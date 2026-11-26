@@ -149,6 +149,12 @@ def callback_rocm_bitcode_path(rocdl_dir=None, mcpu=None):
         else:
             rocdl_dir = "/opt/rocm/lib/"  # until rocm 3.8
 
+    # Link exactly one ABI library, as clang does: the newest the device libs ship
+    # (600 with recent ROCm, matching LLVM's default code object v6), else 500.
+    abi_name = "oclc_abi_version_500"
+    if exists(join(rocdl_dir, "oclc_abi_version_600.bc")):
+        abi_name = "oclc_abi_version_600"
+
     isa_names = []
     if mcpu:
         arch = str(mcpu).split(":")[0]
@@ -173,7 +179,7 @@ def callback_rocm_bitcode_path(rocdl_dir=None, mcpu=None):
         "oclc_unsafe_math_off",
         "oclc_unsafe_math_on",
         "oclc_wavefrontsize64_on",
-        "oclc_abi_version_500",
+        abi_name,
     ]
 
     # Removed from newer ROCm device libs (the daz / sqrt controls became

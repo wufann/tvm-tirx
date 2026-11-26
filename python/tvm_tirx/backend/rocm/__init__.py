@@ -16,6 +16,7 @@
 # under the License.
 """ROCm-owned TIRx modules."""
 
+from importlib import import_module
 from pathlib import Path
 
 from tvm_ffi.libinfo import load_lib_ctypes
@@ -53,7 +54,8 @@ def register_backend():
     except (OSError, FileNotFoundError, RuntimeError):
         pass
     register_device_target_detector("rocm", _detect_target_from_device)
+    import_module(f"{__name__}.target_tags")
     return None
 
 
-__all__ = ["register_backend"]
+__all__ = ["register_backend", "target_tags"]

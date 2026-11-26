@@ -96,6 +96,10 @@ inline PrimExpr DispatchShuffle(const PrimExpr& e, const Target& target) {
     PrimExpr delta = args[2];
     index = self - delta;
     index = prim::Select(index < (self & ~(width - 1)), self, index);
+  } else if (call->op.same_as(tirx::gpu_warp_shuffle_xor_op())) {
+    PrimExpr lane_mask = args[2];
+    index = self ^ lane_mask;
+    index = prim::Select((index & ~(width - 1)) != (self & ~(width - 1)), self, index);
   } else {
     TVM_FFI_ICHECK(call->op.same_as(tirx::gpu_warp_shuffle_down_op()));
     PrimExpr delta = args[2];
@@ -133,6 +137,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .set_attr<FLowerIntrinsic>("rocm.FLowerIntrinsic", DispatchShuffle);
 
   OpDef("tirx.gpu_warp_shuffle_down")
+      .set_attr<FLowerIntrinsic>("rocm.FLowerIntrinsic", DispatchShuffle);
+
+  OpDef("tirx.gpu_warp_shuffle_xor")
       .set_attr<FLowerIntrinsic>("rocm.FLowerIntrinsic", DispatchShuffle);
 
   OpDef("prim.floor")

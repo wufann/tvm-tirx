@@ -53,6 +53,8 @@
 #include <tvm/runtime/device_api.h>
 #include <tvm/runtime/logging.h>
 
+#include <optional>
+
 #include "../../../../codegen/build_common.h"
 #include "../../../../codegen/llvm/codegen_llvm.h"
 #include "../../../../codegen/llvm/llvm_instance.h"
@@ -93,8 +95,26 @@ class CodeGenAMDGPU : public CodeGenLLVM {
     CodeGenLLVM::AddFunctionInternal(gvar, f);
     function_->setCallingConv(llvm::CallingConv::AMDGPU_KERNEL);
     std::ostringstream attr;
-    attr << "1," << DetectROCMmaxThreadsPerBlock();
+    attr << "1," << MaxFlatWorkGroupSize();
     function_->addFnAttr("amdgpu-flat-work-group-size", attr.str());
+  }
+
+  // Upper bound of the workgroup size for "amdgpu-flat-work-group-size" (HIP's
+  // __launch_bounds__). Use the kernel's own static threadIdx extents when known:
+  // the bound decides the register budget per wave, so the 1024 device maximum
+  // would cap a 256-thread kernel at a quarter of the VGPRs it could use.
+  int64_t MaxFlatWorkGroupSize() {
+    int64_t threads = 1;
+    for (const char* tag : {"threadIdx.x", "threadIdx.y", "threadIdx.z"}) {
+      auto it = thread_extents_.find(tag);
+      if (it == thread_extents_.end()) continue;
+      const auto* extent = analyzer_->Simplify(it->second).as<IntImmObj>();
+      std::optional<int64_t> value;
+      if (extent != nullptr) value = extent->value.as<int64_t>();
+      if (!value.has_value()) return DetectROCMmaxThreadsPerBlock();
+      threads *= *value;
+    }
+    return threads;
   }
 
   void Dispatch_(const BindObj* op) final {
@@ -276,6 +296,17 @@ ffi::Module BuildAMDGPU(IRModule mod, Target target) {
   auto bitcode_files =
       fbitcode(nullptr, ffi::String(llvm_target->GetCPU())).cast<ffi::Array<ffi::String>>();
 
+  // Pin the code object version to the linked oclc_abi_version_* library. Without a
+  // module flag LLVM falls back to its global -amdhsa-code-object-version option, which
+  // the HIP runtime's comgr (sharing the same libLLVM) resets once it initializes, so
+  // the version silently changed between kernels in one process (6 before, 5 after).
+  int code_object_version = 0;
+  for (auto& bitcode_path : bitcode_files) {
+    std::string path = bitcode_path;
+    if (path.find("oclc_abi_version_600") != std::string::npos) code_object_version = 600;
+    if (path.find("oclc_abi_version_500") != std::string::npos) code_object_version = 500;
+  }
+
   for (auto& bitcode_path : bitcode_files) {
     std::unique_ptr<llvm::Module> mlib = llvm_instance.LoadIR(bitcode_path);
 #if TVM_LLVM_VERSION >= 210
@@ -292,6 +323,9 @@ ffi::Module BuildAMDGPU(IRModule mod, Target target) {
   }
 
   std::unique_ptr<llvm::Module> module = cg->Finish();
+  if (code_object_version != 0 && !module->getModuleFlag("amdhsa_code_object_version")) {
+    module->addModuleFlag(llvm::Module::Error, "amdhsa_code_object_version", code_object_version);
+  }
   llvm::SmallString<8> dataObj, data_ll, dataAsm;
   llvm::raw_svector_ostream destObj(dataObj), dest_ll(data_ll), destAsm(dataAsm);
   destObj.SetUnbuffered();

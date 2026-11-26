@@ -166,5 +166,56 @@ def test_rocm_vectorized_exp():
     tvm_tirx.testing.run_with_gpu_lock(run_and_check)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_rocm(), reason="need rocm")
+def test_rocm_warp_shuffle_xor_wave64():
+    @T.function
+    def func(A: T.Tensor((64,), dtype="float32"), B: T.Tensor((64,), dtype="float32")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as tx:
+                v = T.alloc_tensor(ty_args=[T.Tensor((1,), "float32", scope="local")])
+                mask = T.alloc_tensor(ty_args=[T.Tensor((1,), "uint32", scope="local")])
+                v[0] = A[tx]
+                for s in T.unroll(6):
+                    v[0] = v[0] + T.gpu_warp_shuffle_xor(mask[0], v[0], 32 >> s, 64, 64)
+                B[tx] = v[0]
+
+    mod = tvm_tirx.compile(func, target="rocm")
+
+    def run_and_check():
+        dev = tvm_tirx.rocm(0)
+        a_np = np.random.uniform(size=(64,)).astype("float32")
+        a = tvm_tirx.runtime.tensor(a_np, dev)
+        b = tvm_tirx.runtime.tensor(np.zeros((64,), "float32"), dev)
+        mod(a, b)
+        tvm_tirx.testing.assert_allclose(b.numpy(), np.full((64,), a_np.sum()), rtol=1e-5)
+
+    tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+
+
+def test_rocm_gfx950_target_tag():
+    target = tvm_tirx.target.Target("amd/instinct-mi355x")
+    assert str(target.attrs["mcpu"]) == "gfx950"
+    assert int(target.attrs["max_shared_memory_per_block"]) == 163840
+    assert int(target.attrs["max_threads_per_block"]) == 1024
+    assert int(target.attrs["thread_warp_size"]) == 64
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.device_enabled("rocm"), reason="need rocm codegen")
+def test_rocm_launch_bounds_and_code_object_version():
+    @T.function
+    def func(A: T.Tensor((256,), "float32"), B: T.Tensor((256,), "float32")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 256) as tx:
+                B[tx] = A[tx] + T.float32(1)
+
+    mod = tvm_tirx.compile(func, target={"kind": "rocm", "mcpu": "gfx950"})
+    dev_mod = mod.mod.imports[0]
+    # The workgroup bound comes from the kernel's own launch extent, not the device max.
+    assert '"amdgpu-flat-work-group-size"="1,256"' in dev_mod.inspect_source("hip")
+    # The code object version is pinned by a module flag (not LLVM's global option).
+    assert "amdhsa_code_object_version" in dev_mod.inspect_source("hip")
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
