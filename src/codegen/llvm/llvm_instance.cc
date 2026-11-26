@@ -90,6 +90,20 @@ ArrayRef<SubtargetFeatureKV>& featViewer(MCSubtargetInfo);
 #endif
 #endif
 
+namespace {
+// Key of a SubtargetSubTypeKV / SubtargetFeatureKV entry. Upstream LLVM 23 replaced
+// the `Key` field with a `key()` accessor, but vendor 23.0git snapshots (e.g. AMD's
+// ROCm LLVM) still have the field, so TVM_LLVM_VERSION cannot tell them apart.
+template <typename KV>
+std::string SubtargetKVKey(const KV& kv) {
+  if constexpr (requires { kv.key(); }) {
+    return std::string(kv.key());
+  } else {
+    return std::string(kv.Key);
+  }
+}
+}  // namespace
+
 namespace tvm {
 namespace codegen {
 
@@ -471,11 +485,7 @@ bool LLVMTargetInfo::IsValidCPU(const std::string& cpu) const {
   if (mc_info) {
 #if TVM_LLVM_VERSION >= 170
     for (const auto& desc : mc_info->getAllProcessorDescriptions()) {
-#if TVM_LLVM_VERSION >= 230
-      if (cpu == desc.key()) {
-#else
-      if (cpu == desc.Key) {
-#endif
+      if (cpu == SubtargetKVKey(desc)) {
         return true;
       }
     }
@@ -909,11 +919,7 @@ const ffi::Array<ffi::String> LLVMTargetInfo::GetAllLLVMTargetArches() const {
       MCInfo->getAllProcessorDescriptions();
 #endif
   for (const auto& arch : llvm_arches) {
-#if TVM_LLVM_VERSION >= 230
-    cpu_arches.push_back(arch.key());
-#else
-    cpu_arches.push_back(arch.Key);
-#endif
+    cpu_arches.push_back(SubtargetKVKey(arch));
   }
 
   return cpu_arches;
@@ -944,13 +950,8 @@ const ffi::Map<ffi::String, ffi::String> LLVMTargetInfo::GetAllLLVMCpuFeatures()
   // TVM doesn't have an FFI friendly Set, so use a Map instead for now
   ffi::Map<ffi::String, ffi::String> cpu_features;
   for (const auto& feat : llvm_features) {
-#if TVM_LLVM_VERSION >= 230
-    if (MCInfo->checkFeatures("+" + std::string(feat.key()))) {
-      cpu_features.Set(feat.key(), "");
-#else
-    if (MCInfo->checkFeatures("+" + std::string(feat.Key))) {
-      cpu_features.Set(feat.Key, "");
-#endif
+    if (MCInfo->checkFeatures("+" + SubtargetKVKey(feat))) {
+      cpu_features.Set(SubtargetKVKey(feat), "");
     }
   }
 
