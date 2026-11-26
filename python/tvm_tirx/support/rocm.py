@@ -125,7 +125,7 @@ def callback_rocm_link(obj_bin):
 
 
 @tvm_ffi.register_global_func("tvm_callback_rocm_bitcode_path")
-def callback_rocm_bitcode_path(rocdl_dir=None):
+def callback_rocm_bitcode_path(rocdl_dir=None, mcpu=None):
     """Utility function to find ROCm device library bitcodes
 
     Parameters
@@ -133,6 +133,11 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
     rocdl_dir : str
         The path to rocm library directory
         The default value is the standard location
+
+    mcpu : str, optional
+        Target GPU (e.g. ``gfx950`` or ``gfx950:sramecc+:xnack-``). When given, the
+        matching ``oclc_isa_version_<arch>`` library is required and linked ahead of
+        the generic ones, so ``__oclc_ISA_version`` matches the target.
     """
     # seems link order matters.
 
@@ -144,6 +149,12 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
         else:
             rocdl_dir = "/opt/rocm/lib/"  # until rocm 3.8
 
+    isa_names = []
+    if mcpu:
+        arch = str(mcpu).split(":")[0]
+        if arch.startswith("gfx"):
+            isa_names.append("oclc_isa_version_" + arch[3:])
+
     bitcode_names = [
         "oclc_daz_opt_on",
         "ocml",
@@ -154,6 +165,7 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
         "oclc_finite_only_off",
         "oclc_finite_only_on",
         # todo (t-vi): an alternative might be to scan for the
+        *isa_names,
         "oclc_isa_version_803",
         "oclc_isa_version_900",  # isa version files (if the linker throws out
         "oclc_isa_version_906",  # the unneeded ones or we filter for the arch we need)
@@ -164,14 +176,25 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
         "oclc_abi_version_500",
     ]
 
+    # Removed from newer ROCm device libs (the daz / sqrt controls became
+    # function attributes), so their absence is not an error.
+    optional_names = {
+        "irif",
+        "oclc_daz_opt_on",
+        "oclc_daz_opt_off",
+        "oclc_correctly_rounded_sqrt_on",
+        "oclc_correctly_rounded_sqrt_off",
+    }
+
     bitcode_files = []
     for n in bitcode_names:
         p = join(rocdl_dir, n + ".bc")  # rocm >= 3.9
         if not exists(p):  # rocm <= 3.8
             p = join(rocdl_dir, n + ".amdgcn.bc")
         if exists(p):
-            bitcode_files.append(p)
-        elif "isa_version" not in n and n not in {"irif"}:
+            if p not in bitcode_files:
+                bitcode_files.append(p)
+        elif n in isa_names or ("isa_version" not in n and n not in optional_names):
             raise RuntimeError("could not find bitcode " + n)
 
     return tvm_ffi.convert(bitcode_files)
