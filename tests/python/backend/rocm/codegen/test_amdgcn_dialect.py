@@ -173,3 +173,39 @@ def test_schedule_hints_in_isa():
     seq = "".join({"global_load_dwordx4": "L", "s_setprio": "P"}.get(o, "M") for o in ops)
     assert seq.count("M") == kt_n and seq.startswith("P") and seq.endswith("P")
     assert "LLMLLM" in seq, seq
+
+
+def _mfma_acc_kernel(fn_attrs):
+    @T.function
+    def func(A: T.Tensor((512,), "int16"), Bt: T.Tensor((512,), "int16"), C: T.Tensor((256,), "float32")):
+        T.func_attr(fn_attrs)
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as l:
+                acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
+                acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma(
+                    "16x16x32", "bf16",
+                    A[T.Ramp((l % 16) * 32 + (l // 16) * 8, 1, 8)],
+                    Bt[T.Ramp((l % 16) * 32 + (l // 16) * 8, 1, 8)],
+                    T.Broadcast(T.float32(0), 4),
+                )
+                for i in range(4):
+                    C[((l // 16) * 4 + i) * 16 + l % 16] = acc[i]
+
+    return func
+
+
+def test_llvm_options_force_agpr_mfma_form():
+    """target llvm-options + rocm.llvm_fn_attrs select the AGPR form of MFMA, scoped to one build."""
+    agpr_func = _mfma_acc_kernel({"rocm.llvm_fn_attrs": {"amdgpu-agpr-alloc": "256"}})
+    target = {**TARGET, "llvm-options": ["amdgpu-mfma-vgpr-form=0"]}
+    s = device_asm(tvm_tirx.compile(agpr_func, target=target))
+    assert re.search(r"v_mfma_f32_16x16x32_bf16 a\[", s), "expected an AGPR accumulator"
+    assert '"amdgpu-agpr-alloc"="256"' in tvm_tirx.compile(agpr_func, target=target).mod.imports[0].inspect_source("hip")
+    # the option is reset after the build: the default heuristics pick the VGPR form again
+    s = device_asm(tvm_tirx.compile(_mfma_acc_kernel({}), target=TARGET))
+    assert re.search(r"v_mfma_f32_16x16x32_bf16 v\[", s)
+
+
+def test_llvm_options_unknown_rejected():
+    with pytest.raises(Exception, match="Unknown LLVM option"):
+        tvm_tirx.compile(_mfma_acc_kernel({}), target={**TARGET, "llvm-options": ["no-such-option=1"]})

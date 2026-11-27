@@ -35,6 +35,7 @@
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/Alignment.h>
 #include <llvm/Support/CodeGen.h>
+#include <llvm/Support/CommandLine.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
@@ -289,7 +290,40 @@ class CodeGenAMDGPU : public CodeGenLLVM {
   }
 };
 
+// Applies target "llvm-options" ("name=value") to LLVM's global cl::opt registry for the
+// lifetime of one build and resets them afterwards. Unlike the generic "cl-opt" support
+// this goes through Option::addOccurrence, so options of any parser type work (e.g.
+// amdgpu-mfma-vgpr-form is a cl::boolOrDefault: unset = heuristics, 0 = force AGPR form).
+class ScopedLLVMOptions {
+ public:
+  explicit ScopedLLVMOptions(const Target& target) {
+    auto values = target->GetAttr<ffi::Array<ffi::String>>("llvm-options");
+    if (!values.has_value()) return;
+    auto& registry = llvm::cl::getRegisteredOptions();
+    for (const ffi::String& item : values.value()) {
+      std::string text = item;
+      size_t eq = text.find('=');
+      std::string name = text.substr(0, eq);
+      std::string value = eq == std::string::npos ? "" : text.substr(eq + 1);
+      while (!name.empty() && name[0] == '-') name.erase(0, 1);
+      auto it = registry.find(name);
+      TVM_FFI_CHECK(it != registry.end(), ValueError) << "Unknown LLVM option \"" << name << "\"";
+      llvm::cl::Option* opt = it->second;
+      TVM_FFI_CHECK(!opt->addOccurrence(0, name, value), ValueError)
+          << "Invalid value \"" << value << "\" for LLVM option \"" << name << "\"";
+      applied_.push_back(opt);
+    }
+  }
+  ~ScopedLLVMOptions() {
+    for (llvm::cl::Option* opt : applied_) opt->reset();
+  }
+
+ private:
+  std::vector<llvm::cl::Option*> applied_;
+};
+
 ffi::Module BuildAMDGPU(IRModule mod, Target target) {
+  ScopedLLVMOptions scoped_llvm_options(target);
   LLVMInstance llvm_instance;
 
   With<LLVMTarget> llvm_target(llvm_instance, target);

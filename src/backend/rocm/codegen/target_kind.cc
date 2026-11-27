@@ -123,6 +123,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def_option<ffi::String>("mcpu")
       .def_option<ffi::String>("mtriple")
       .def_option<ffi::Array<ffi::String>>("mattr")
+      // LLVM command-line options applied only while this target is compiled, as
+      // "name=value" (any option type, e.g. "amdgpu-mfma-vgpr-form=0").
+      .def_option<ffi::Array<ffi::String>>("llvm-options")
       // TODO(masahi): Support querying from a target device
       // On RDNA cards, thread_warp_size should be 32
       .def_option<int64_t>("max_num_threads", refl::DefaultValue(256))
