@@ -1385,6 +1385,23 @@ llvm::Value* CodeGenLLVM::CreateIntrinsic(const CallObj* op) {
     llvm::Function* f = GetIntrinsicDecl(id, return_type, arg_type);
     TVM_FFI_ICHECK(f) << "Cannot find intrinsic declaration, possible type mismatch: "
                       << llvmGetIntrinName(id);
+    // TIR has no in-register bf16 (BF16 is legalized to f32 compute / u16 storage), so
+    // e.g. MFMA bf16 operands arrive as <8 x i16>. Reinterpret same-sized values to the
+    // declared parameter types of non-overloaded intrinsics instead of failing in the verifier.
+    llvm::FunctionType* f_ty = f->getFunctionType();
+    auto same_bits = [](llvm::Type* a, llvm::Type* b) {
+      return a->isSized() && b->isSized() && !a->isPointerTy() && !b->isPointerTy() &&
+             a->getPrimitiveSizeInBits() == b->getPrimitiveSizeInBits() &&
+             a->getPrimitiveSizeInBits() != 0;
+    };
+    if (!f_ty->isVarArg() && f_ty->getNumParams() == arg_value.size()) {
+      for (size_t i = 0; i < arg_value.size(); ++i) {
+        llvm::Type* want = f_ty->getParamType(i);
+        if (arg_value[i]->getType() != want && same_bits(arg_value[i]->getType(), want)) {
+          arg_value[i] = builder_->CreateBitCast(arg_value[i], want);
+        }
+      }
+    }
     // In earlier versions of LLVM's, the prefetch intrinsic is not
     // overloaded, and always takes the first argument as i8*.  If
     // this is the case, this argument should insert a cast to i8*.
@@ -1397,7 +1414,11 @@ llvm::Value* CodeGenLLVM::CreateIntrinsic(const CallObj* op) {
             builder_->CreatePointerCast(arg_value[0], llvmGetPointerTo(t_char_, addrspace));
       }
     }
-    return builder_->CreateCall(f, arg_value);
+    llvm::Value* result = builder_->CreateCall(f, arg_value);
+    if (result->getType() != return_type && same_bits(result->getType(), return_type)) {
+      result = builder_->CreateBitCast(result, return_type);
+    }
+    return result;
   } else if (op->op.same_as(tirx::gpu_storage_sync_op())) {
     return CreateStorageSync(op);
   } else if (op->op.same_as(tirx::address_of_op())) {
