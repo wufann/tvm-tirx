@@ -609,6 +609,9 @@ call_llvm_intrin = _auto_emit_void_call(_tir_op.call_llvm_intrin)
 call_llvm_pure_intrin = _auto_emit_void_call(_tir_op.call_llvm_pure_intrin)
 
 
+call_llvm_inline_asm = _auto_emit_void_call(_tir_op.call_llvm_inline_asm)
+
+
 masked_load = _auto_emit_void_call(_tir_op.masked_load)
 
 
@@ -803,6 +806,7 @@ __all__ = [
     "call_ffi_kernel",
     "call_intrin",
     "call_kernel",
+    "call_llvm_inline_asm",
     "call_llvm_intrin",
     "call_llvm_pure_intrin",
     "call_packed",

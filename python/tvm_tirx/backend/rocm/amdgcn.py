@@ -1,0 +1,210 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""AMDGCN (CDNA3/CDNA4) instruction dialect for TIRx on ROCm, v0.
+
+Every entry lowers through the LLVM AMDGPU backend: an ``llvm.amdgcn.*`` intrinsic when
+one exists, otherwise LLVM inline assembly (``asm``). The LLVM backend still runs its
+own scheduling and waitcnt insertion on top: explicit ``s_waitcnt`` / ``s_setprio`` /
+``sched_group_barrier`` are kept where written, and LLVM only *adds* waits that data
+dependencies require. bf16/fp8 operands are passed as integer bit patterns (TIR has no
+in-register bf16 on ROCm); same-sized vectors are bitcast to the intrinsic types.
+
+Use from TVMScript as ``T.amdgcn.<name>(...)``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from tvm_tirx.ir.location import UNKNOWN_LOC, Location
+from tvm_tirx.tirx.op import call_llvm_inline_asm, call_llvm_intrin, call_llvm_pure_intrin
+
+
+@dataclass(frozen=True)
+class MfmaEntry:
+    """One MFMA variant: operand/accumulator TIR types and per-lane layout notes."""
+
+    intrinsic: str
+    a_ty: str
+    b_ty: str
+    c_ty: str
+    layout: str
+    verified: bool = False
+
+
+# (shape, dtype) -> entry. Layouts are per lane l of a wave64 (A row-major MxK, B given
+# as Bt = NxK, D = MxN); "verified" entries are checked against torch in the tests.
+MFMA = {
+    ("16x16x32", "bf16"): MfmaEntry(
+        "llvm.amdgcn.mfma.f32.16x16x32.bf16", "int16x8", "int16x8", "float32x4",
+        "A: row l%16, k (l//16)*8..+8; Bt: col l%16, same k; D: col l%16, rows (l//16)*4..+4",
+        verified=True,
+    ),
+    ("32x32x16", "bf16"): MfmaEntry(
+        "llvm.amdgcn.mfma.f32.32x32x16.bf16", "int16x8", "int16x8", "float32x16",
+        "A: row l%32, k (l//32)*8..+8; Bt: col l%32, same k; "
+        "D[i]: col l%32, row (i//4)*8 + (l//32)*4 + i%4",
+        verified=True,
+    ),
+    ("16x16x32", "f16"): MfmaEntry(
+        "llvm.amdgcn.mfma.f32.16x16x32.f16", "float16x8", "float16x8", "float32x4",
+        "as 16x16x32 bf16",
+    ),
+    ("32x32x16", "f16"): MfmaEntry(
+        "llvm.amdgcn.mfma.f32.32x32x16.f16", "float16x8", "float16x8", "float32x16",
+        "as 32x32x16 bf16",
+    ),
+    ("16x16x32", "fp8"): MfmaEntry(
+        "llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8", "int64", "int64", "float32x4",
+        "A: row l%16, k (l//16)*8..+8 (8 x fp8 in an i64)",
+    ),
+}
+
+
+class SG:
+    """Instruction classes for ``sched_barrier`` / ``sched_group_barrier`` masks."""
+
+    NONE = 0x0000
+    ALU = 0x0001  # all non-memory, non-side-effect instructions
+    VALU = 0x0002
+    SALU = 0x0004
+    MFMA = 0x0008
+    VMEM = 0x0010
+    VMEM_READ = 0x0020
+    VMEM_WRITE = 0x0040
+    DS = 0x0080
+    DS_READ = 0x0100
+    DS_WRITE = 0x0200
+    TRANS = 0x0400
+
+
+def waitcnt_imm(vmcnt=None, expcnt=None, lgkmcnt=None):
+    """gfx9 ``s_waitcnt`` immediate; an omitted counter is not waited on."""
+    vm = 63 if vmcnt is None else vmcnt
+    exp = 7 if expcnt is None else expcnt
+    lgkm = 15 if lgkmcnt is None else lgkmcnt
+    if not (0 <= vm <= 63 and 0 <= exp <= 7 and 0 <= lgkm <= 15):
+        raise ValueError(f"s_waitcnt out of range: vmcnt={vmcnt} expcnt={expcnt} lgkmcnt={lgkmcnt}")
+    return (vm & 0xF) | (exp << 4) | (lgkm << 8) | ((vm >> 4) << 14)
+
+
+# ---------------------------------------------------------------- matrix
+
+
+def mfma(shape, dtype, a, b, c, cbsz=0, abid=0, blgp=0, *, loc: Location = UNKNOWN_LOC):
+    """``v_mfma_f32_<shape>_<dtype>``: returns ``c + a @ b`` for one wave (see ``MFMA``)."""
+    try:
+        e = MFMA[(shape, dtype)]
+    except KeyError:
+        raise ValueError(f"unsupported MFMA {shape} {dtype}; known: {sorted(MFMA)}") from None
+    return call_llvm_pure_intrin(e.intrinsic, a, b, c, cbsz, abid, blgp, ty=e.c_ty, loc=loc)
+
+
+# ---------------------------------------------------------------- memory
+
+
+def global_load_lds(src, lds, size=16, offset=0, aux=0, *, loc: Location = UNKNOWN_LOC):
+    """``global_load_lds_dword{,x2,x3,x4}``: each lane copies ``size`` bytes from its global
+    address ``src`` to ``lds + offset + lane * size`` without going through VGPRs.
+    ``lds`` must be wave-uniform (it is placed in M0). Completion is tracked by vmcnt."""
+    if size not in (1, 2, 4, 12, 16):
+        raise ValueError(f"global_load_lds size must be 1, 2, 4, 12 or 16 bytes, got {size}")
+    return call_llvm_intrin(
+        "llvm.amdgcn.global.load.lds", src, lds, size, offset, aux, ty="void", loc=loc
+    )
+
+
+def ds_read_tr16_b64(lds, *, loc: Location = UNKNOWN_LOC):
+    """``ds_read_b64_tr_b16``: transposing LDS read of 4 x 16-bit values (gfx950)."""
+    return call_llvm_intrin("llvm.amdgcn.ds.read.tr16.b64", lds, ty="int16x4", loc=loc)
+
+
+# ---------------------------------------------------------------- sync / scheduling
+
+
+def s_waitcnt(vmcnt=None, expcnt=None, lgkmcnt=None, *, loc: Location = UNKNOWN_LOC):
+    """``s_waitcnt``: wait until at most the given numbers of operations are outstanding."""
+    imm = waitcnt_imm(vmcnt, expcnt, lgkmcnt)
+    return call_llvm_intrin("llvm.amdgcn.s.waitcnt", imm, ty="void", loc=loc)
+
+
+def s_barrier(*, loc: Location = UNKNOWN_LOC):
+    """``s_barrier``: workgroup barrier (dropped by LLVM when the workgroup is one wave)."""
+    return call_llvm_intrin("llvm.amdgcn.s.barrier", ty="void", loc=loc)
+
+
+def s_setprio(prio, *, loc: Location = UNKNOWN_LOC):
+    """``s_setprio``: wave issue priority 0..3."""
+    from tvm_tirx.tirx import const  # pylint: disable=import-outside-toplevel
+
+    return call_llvm_intrin("llvm.amdgcn.s.setprio", const(prio, "int16"), ty="void", loc=loc)
+
+
+def s_sleep(n, *, loc: Location = UNKNOWN_LOC):
+    """``s_sleep``: sleep about 64 * n cycles."""
+    return call_llvm_intrin("llvm.amdgcn.s.sleep", n, ty="void", loc=loc)
+
+
+def sched_barrier(mask=SG.NONE, *, loc: Location = UNKNOWN_LOC):
+    """Scheduler fence: only instruction classes in ``mask`` may cross it."""
+    return call_llvm_intrin("llvm.amdgcn.sched.barrier", mask, ty="void", loc=loc)
+
+
+def sched_group_barrier(mask, size, sync_id=0, *, loc: Location = UNKNOWN_LOC):
+    """Ask the scheduler for a group of ``size`` instructions of class ``mask``; consecutive
+    calls with the same ``sync_id`` form an ordered pipeline of groups."""
+    return call_llvm_intrin(
+        "llvm.amdgcn.sched.group.barrier", mask, size, sync_id, ty="void", loc=loc
+    )
+
+
+# ---------------------------------------------------------------- lanes / conversion
+
+
+def readfirstlane(value, *, loc: Location = UNKNOWN_LOC):
+    """``v_readfirstlane_b32``: the value of the first active lane, as a uniform value."""
+    return call_llvm_intrin("llvm.amdgcn.readfirstlane", value, ty="int32", loc=loc)
+
+
+def cvt_pk_bf16_f32(lo, hi, *, loc: Location = UNKNOWN_LOC):
+    """``v_cvt_pk_bf16_f32``: round two f32 to bf16 (RNE) and pack them, ``lo`` in bits 15:0."""
+    return asm("v_cvt_pk_bf16_f32 $0, $1, $2", "=v,v,v", lo, hi, ty="int32",
+               side_effects=False, loc=loc)
+
+
+def asm(text, constraints, *args, ty="void", side_effects=True, loc: Location = UNKNOWN_LOC):
+    """Inline assembly escape hatch (``$0``.. operands; AMDGPU constraints ``v``/``s``/``a``)."""
+    return call_llvm_inline_asm(text, constraints, *args, ty=ty, side_effects=side_effects, loc=loc)
+
+
+__all__ = [
+    "MFMA",
+    "SG",
+    "asm",
+    "cvt_pk_bf16_f32",
+    "ds_read_tr16_b64",
+    "global_load_lds",
+    "mfma",
+    "readfirstlane",
+    "s_barrier",
+    "s_setprio",
+    "s_sleep",
+    "s_waitcnt",
+    "sched_barrier",
+    "sched_group_barrier",
+    "waitcnt_imm",
+]

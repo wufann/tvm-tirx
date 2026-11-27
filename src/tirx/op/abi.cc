@@ -102,6 +102,21 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .expose();
 }
 
+const Op& call_llvm_inline_asm_op() {
+  static const Op op = Op::Get("tirx.call_llvm_inline_asm");
+  return op;
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tirx.call_llvm_inline_asm")
+      .signature(sig::arg("asm", "The assembly template."),
+                 sig::arg("constraints", "The LLVM inline-asm constraint string."),
+                 sig::arg<IntExpr>("has_side_effects", "Nonzero if the asm has side effects."),
+                 sig::var_args("args"))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+}
+
 const Op& call_spirv_pure_glsl450_op() {
   static const Op op = Op::Get("tirx.call_spirv_pure_glsl450");
   return op;

@@ -68,6 +68,17 @@ TVM_TIRX_DLL const Op& call_llvm_intrin_op();
 TVM_TIRX_DLL const Op& call_llvm_pure_intrin_op();
 
 /*!
+ * \brief Invoke LLVM inline assembly (e.g. an AMDGCN instruction LLVM cannot be asked for).
+ *
+ * Arguments, in order:
+ * - args[0]: asm, The assembly template ($0, $1, ... refer to the operands).
+ * - args[1]: constraints, The LLVM constraint string (outputs first, e.g. "=v,v,v").
+ * - args[2]: has_side_effects, Nonzero to keep the statement even if its result is unused.
+ * - args[3...]: args, trailing PrimExpr operands.
+ */
+TVM_TIRX_DLL const Op& call_llvm_inline_asm_op();
+
+/*!
  * \brief Invoke a pure GLSL450 SPIR-V intrinsic.
  *
  * Arguments, in order:

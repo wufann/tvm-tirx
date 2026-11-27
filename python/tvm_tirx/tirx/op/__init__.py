@@ -556,6 +556,49 @@ def call_llvm_intrin(name, *args, ty, loc: Location = UNKNOWN_LOC):
     )
 
 
+def call_llvm_inline_asm(
+    asm, constraints, *args, ty="void", side_effects=True, loc: Location = UNKNOWN_LOC
+):
+    """Build expression by calling LLVM inline assembly.
+
+    Parameters
+    ----------
+    asm : str
+        The assembly template; ``$0``, ``$1``, ... name the operands in constraint order.
+
+    constraints : str
+        The LLVM constraint string, outputs first (e.g. ``"=v,v,v"``; AMDGPU: ``v`` VGPR,
+        ``s`` SGPR, ``a`` AGPR, ``i`` immediate).
+
+    args : list
+        The input operands.
+
+    ty : str
+        The data type of the result (``"void"`` for none).
+
+    side_effects : bool
+        Keep the asm even when its result is unused, and do not move it across other
+        side-effecting code.
+
+    loc : Location, optional
+        The location of this operator in the source code.
+
+    Returns
+    -------
+    call : Expr
+        The call expression.
+    """
+    return call_intrin(
+        "tirx.call_llvm_inline_asm",
+        tvm_tirx.ir.StringImm(asm),
+        tvm_tirx.ir.StringImm(constraints),
+        tvm_tirx.tirx.const(1 if side_effects else 0, "int32"),
+        *args,
+        loc=loc,
+        ty=ty,
+    )
+
+
 def call_llvm_pure_intrin(name, *args, ty, loc: Location = UNKNOWN_LOC):
     """Build expression by calling a pure llvm intrinsic function
 

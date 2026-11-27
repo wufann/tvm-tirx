@@ -58,6 +58,7 @@
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/FMF.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instructions.h>
@@ -1419,6 +1420,30 @@ llvm::Value* CodeGenLLVM::CreateIntrinsic(const CallObj* op) {
       result = builder_->CreateBitCast(result, return_type);
     }
     return result;
+  } else if (op->op.same_as(tirx::call_llvm_inline_asm_op())) {
+    TVM_FFI_ICHECK_GE(args.size(), 3U);
+    std::string asm_str = args[0].as_or_throw<StringImm>()->value;
+    std::string constraints = args[1].as_or_throw<StringImm>()->value;
+    bool side_effects =
+        args[2].as_or_throw<IntImm>()->value.as<int64_t>().value_or(1) != 0;
+    std::vector<llvm::Value*> arg_value;
+    std::vector<llvm::Type*> arg_type;
+    for (size_t i = 3; i < args.size(); ++i) {
+      arg_value.push_back(MakeValue(args[i]));
+      arg_type.push_back(arg_value.back()->getType());
+    }
+    llvm::FunctionType* fty = llvm::FunctionType::get(GetLLVMType(ret_type), arg_type, false);
+#if TVM_LLVM_VERSION >= 150
+    if (llvm::Error err = llvm::InlineAsm::verify(fty, constraints)) {
+      TVM_FFI_THROW(ValueError) << "Invalid inline asm constraints \"" << constraints
+                                << "\" for \"" << asm_str << "\": " << llvm::toString(std::move(err));
+    }
+#else
+    TVM_FFI_CHECK(llvm::InlineAsm::Verify(fty, constraints), ValueError)
+        << "Invalid inline asm constraints \"" << constraints << "\" for \"" << asm_str << "\"";
+#endif
+    llvm::InlineAsm* ia = llvm::InlineAsm::get(fty, asm_str, constraints, side_effects);
+    return builder_->CreateCall(fty, ia, arg_value);
   } else if (op->op.same_as(tirx::gpu_storage_sync_op())) {
     return CreateStorageSync(op);
   } else if (op->op.same_as(tirx::address_of_op())) {
