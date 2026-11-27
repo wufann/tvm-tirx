@@ -79,6 +79,25 @@ TVM_TIRX_DLL const Op& call_llvm_pure_intrin_op();
 TVM_TIRX_DLL const Op& call_llvm_inline_asm_op();
 
 /*!
+ * \brief AMDGPU global->LDS buffer DMA (buffer_load_dword* ... lds), one per lane.
+ *
+ * Lowered to llvm.amdgcn.make.buffer.rsrc(base, 0, num_records, flags) +
+ * llvm.amdgcn.raw.ptr.buffer.load.lds, so the per-lane address is a 32-bit voffset plus a
+ * scalar soffset on a uniform buffer resource (no 64-bit VGPR address per load).
+ *
+ * Arguments, in order:
+ * - args[0]: base, Global pointer the resource starts at (must be wave-uniform).
+ * - args[1]: num_records, Size of the resource in bytes (out-of-range lanes read 0).
+ * - args[2]: lds, LDS destination base (wave-uniform; lane i writes lds + offset + i * size).
+ * - args[3]: size, Bytes per lane (1, 2, 4, 12 or 16).
+ * - args[4]: voffset, Per-lane byte offset.
+ * - args[5]: soffset, Uniform byte offset.
+ * - args[6]: offset, Immediate byte offset.
+ * - args[7]: aux, Cache policy bits.
+ */
+TVM_TIRX_DLL const Op& amdgcn_buffer_load_lds_op();
+
+/*!
  * \brief Invoke a pure GLSL450 SPIR-V intrinsic.
  *
  * Arguments, in order:

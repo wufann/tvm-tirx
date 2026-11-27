@@ -209,3 +209,34 @@ def test_llvm_options_force_agpr_mfma_form():
 def test_llvm_options_unknown_rejected():
     with pytest.raises(Exception, match="Unknown LLVM option"):
         tvm_tirx.compile(_mfma_acc_kernel({}), target={**TARGET, "llvm-options": ["no-such-option=1"]})
+
+
+@pytest.mark.gpu
+@requires_gfx950
+def test_buffer_load_lds_dwordx4():
+    """buffer_load ... lds: loop-invariant voffset + uniform soffset; zero for out-of-range."""
+
+    @T.function
+    def func(A: T.Tensor((1024,), "int16"), B: T.Tensor((1024,), "int16")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as l:
+                S = T.alloc_tensor(ty_args=[T.Tensor((1024,), "int16", scope="shared")])
+                for j in range(2):
+                    # 2 x 1 KB rows of 64 lanes x 16 B; soffset moves to the second half of A,
+                    # whose resource covers only 1.5 KB -> the last 512 B read as zero
+                    T.amdgcn.buffer_load_lds(T.address_of(A[0]), 1536, T.address_of(S[j * 512]),
+                                             l * 16, j * 1024)
+                T.amdgcn.s_waitcnt(vmcnt=0)
+                for i in range(16):
+                    B[l * 16 + i] = S[l * 16 + i]
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    s = device_asm(f)
+    assert re.search(r"buffer_load_dwordx4 v\d+, s\[\d+:\d+\], (s\d+|0) offen lds", s), s[-2000:]
+    dev = tvm_tirx.rocm(0)
+    a_np = np.random.randint(-32768, 32767, 1024).astype("int16")
+    b = tvm_tirx.runtime.tensor(np.zeros(1024, "int16"), dev)
+    f(tvm_tirx.runtime.tensor(a_np, dev), b)
+    expect = a_np.copy()
+    expect[768:] = 0
+    np.testing.assert_array_equal(b.numpy(), expect)

@@ -279,7 +279,38 @@ class CodeGenAMDGPU : public CodeGenLLVM {
       return builder_->CreateAtomicRMW(llvm::AtomicRMWInst::Add, v0, v1, llvm::MaybeAlign(),
                                        llvm::AtomicOrdering::Monotonic);
     }
+    if (op->op.same_as(tirx::amdgcn_buffer_load_lds_op())) {
+      return CreateBufferLoadLDS(op);
+    }
     return CodeGenLLVM::CreateIntrinsic(op);
+  }
+
+  // buffer_load_dword* ... lds through a raw buffer resource built from a global pointer.
+  // The resource is a pure function of (base, num_records), so LLVM keeps it in SGPRs and
+  // hoists it out of loops; only the 32-bit voffset is per lane.
+  llvm::Value* CreateBufferLoadLDS(const CallObj* op) {
+    const ffi::Array<Expr>& args = op->args;
+    TVM_FFI_ICHECK_EQ(args.size(), 8U);
+    llvm::Value* base = MakeValue(args[0]);
+    llvm::Value* num_records = MakeValue(args[1]);
+    llvm::Value* lds = MakeValue(args[2]);
+    llvm::Type* rsrc_ty = llvm::PointerType::get(*llvm_target_->GetContext(), 8);
+    llvm::Function* make_rsrc = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+        module_.get(), llvm::Intrinsic::amdgcn_make_buffer_rsrc, {rsrc_ty, base->getType()}));
+    llvm::FunctionType* mk_ty = make_rsrc->getFunctionType();
+    num_records = builder_->CreateZExtOrTrunc(num_records, mk_ty->getParamType(2));
+    // dword3 for CDNA3/CDNA4 raw buffers (CK's CK_BUFFER_RESOURCE_3RD_DWORD for gfx9)
+    llvm::Value* flags = llvm::ConstantInt::get(mk_ty->getParamType(3), 0x00020000);
+    llvm::Value* stride = llvm::ConstantInt::get(mk_ty->getParamType(1), 0);
+    llvm::Value* rsrc = builder_->CreateCall(make_rsrc, {base, stride, num_records, flags});
+    llvm::Function* load_lds = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+        module_.get(), llvm::Intrinsic::amdgcn_raw_ptr_buffer_load_lds, {}));
+    llvm::FunctionType* ld_ty = load_lds->getFunctionType();
+    std::vector<llvm::Value*> call_args = {rsrc, lds};
+    for (size_t i = 3; i < 8; ++i) {
+      call_args.push_back(builder_->CreateSExtOrTrunc(MakeValue(args[i]), ld_ty->getParamType(i - 1)));
+    }
+    return builder_->CreateCall(load_lds, call_args);
   }
 
  protected:

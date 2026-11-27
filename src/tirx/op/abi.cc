@@ -117,6 +117,25 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .expose();
 }
 
+const Op& amdgcn_buffer_load_lds_op() {
+  static const Op op = Op::Get("tirx.amdgcn_buffer_load_lds");
+  return op;
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tirx.amdgcn_buffer_load_lds")
+      .signature(sig::arg("base", "Global pointer the buffer resource starts at."),
+                 sig::arg<IntExpr>("num_records", "Resource size in bytes."),
+                 sig::arg("lds", "LDS destination base."),
+                 sig::arg<IntExpr>("size", "Bytes per lane."),
+                 sig::arg<IntExpr>("voffset", "Per-lane byte offset."),
+                 sig::arg<IntExpr>("soffset", "Uniform byte offset."),
+                 sig::arg<IntExpr>("offset", "Immediate byte offset."),
+                 sig::arg<IntExpr>("aux", "Cache policy bits."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+}
+
 const Op& call_spirv_pure_glsl450_op() {
   static const Op op = Op::Get("tirx.call_spirv_pure_glsl450");
   return op;

@@ -128,6 +128,23 @@ def global_load_lds(src, lds, size=16, offset=0, aux=0, *, loc: Location = UNKNO
     )
 
 
+def buffer_load_lds(base, num_records, lds, voffset, soffset=0, size=16, offset=0, aux=0, *,
+                    loc: Location = UNKNOWN_LOC):
+    """``buffer_load_dword{,x2,x3,x4} ... lds`` on a raw buffer resource over
+    ``[base, base + num_records)``: lane i copies ``size`` bytes from
+    ``base + voffset_i + soffset + offset`` to ``lds + offset + i * size``.
+
+    Unlike ``global_load_lds`` the per-lane address is a 32-bit ``voffset`` (it can stay
+    loop-invariant) and the moving part goes into the uniform ``soffset``; the resource
+    itself is built once and lives in SGPRs. Out-of-range lanes read zero."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    if size not in (1, 2, 4, 12, 16):
+        raise ValueError(f"buffer_load_lds size must be 1, 2, 4, 12 or 16 bytes, got {size}")
+    return call_intrin("tirx.amdgcn_buffer_load_lds", base, num_records, lds, size, voffset,
+                       soffset, offset, aux, ty="void", loc=loc)
+
+
 def ds_read_tr16_b64(lds, *, loc: Location = UNKNOWN_LOC):
     """``ds_read_b64_tr_b16``: transposing LDS read of 4 x 16-bit values (gfx950)."""
     return call_llvm_intrin("llvm.amdgcn.ds.read.tr16.b64", lds, ty="int16x4", loc=loc)
@@ -195,6 +212,7 @@ __all__ = [
     "MFMA",
     "SG",
     "asm",
+    "buffer_load_lds",
     "cvt_pk_bf16_f32",
     "ds_read_tr16_b64",
     "global_load_lds",
