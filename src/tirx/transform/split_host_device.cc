@@ -242,6 +242,12 @@ class HostDeviceSplitter : public StmtExprMutator {
       device_func = WithAttr(std::move(device_func), tvm::tirx::attr::kKernelLaunchParams.name,
                              launch_params.value());
     }
+    // Backend-specific kernel attributes ("rocm.*", e.g. rocm.llvm_fn_attrs) follow the kernel.
+    for (const auto& [key, value] : cur_func_->attrs->dict) {
+      if (std::string(key).rfind("rocm.", 0) == 0) {
+        device_func = WithAttr(std::move(device_func), key, value);
+      }
+    }
     GlobalVar kernel_symbol_global = var_supply_();
     if (region->attrs->dict.count(tvm::backend::cuda::attr::kLaunchFields.name)) {
       Stmt launch = MakeCudaKernelLaunch(kernel_symbol_global, &device_func, call_args, region);

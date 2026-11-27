@@ -97,6 +97,14 @@ class CodeGenAMDGPU : public CodeGenLLVM {
     std::ostringstream attr;
     attr << "1," << MaxFlatWorkGroupSize();
     function_->addFnAttr("amdgpu-flat-work-group-size", attr.str());
+    // Raw LLVM function attributes from T.func_attr({"rocm.llvm_fn_attrs": {...}}), e.g.
+    // {"amdgpu-agpr-alloc": "256"} so MFMA accumulators may live in AGPRs (the attributor
+    // otherwise infers "0" and LLVM selects the VGPR form of MFMA).
+    if (auto fn_attrs = f->GetAttr<ffi::Map<ffi::String, ffi::String>>("rocm.llvm_fn_attrs")) {
+      for (const auto& [key, value] : fn_attrs.value()) {
+        function_->addFnAttr(std::string(key), std::string(value));
+      }
+    }
   }
 
   // Upper bound of the workgroup size for "amdgpu-flat-work-group-size" (HIP's
