@@ -75,6 +75,17 @@ MFMA = {
 }
 
 
+# Block-scaled MFMA (gfx950, OCP MX formats): operands as integer vectors (int32x4 holds 32
+# fp4 / 16 fp8 values per lane... the intrinsic is overloaded on the operand width), one E8M0
+# scale byte per lane per operand (selected from a 32-bit VGPR with opsel).
+MFMA_SCALE = {
+    "16x16x128": ("llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4", "float32x4"),
+    "32x32x64": ("llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4", "float32x16"),
+}
+# cbsz / blgp operand format codes
+MX_FORMAT = {"fp8": 0, "bf8": 1, "fp6": 2, "bf6": 3, "fp4": 4}
+
+
 class SG:
     """Instruction classes for ``sched_barrier`` / ``sched_group_barrier`` masks."""
 
@@ -112,6 +123,42 @@ def mfma(shape, dtype, a, b, c, cbsz=0, abid=0, blgp=0, *, loc: Location = UNKNO
     except KeyError:
         raise ValueError(f"unsupported MFMA {shape} {dtype}; known: {sorted(MFMA)}") from None
     return call_llvm_pure_intrin(e.intrinsic, a, b, c, cbsz, abid, blgp, ty=e.c_ty, loc=loc)
+
+
+def mfma_scale(shape, a, b, c, scale_a, scale_b, fmt_a="fp4", fmt_b="fp4", opsel_a=0, opsel_b=0, *,
+               loc: Location = UNKNOWN_LOC):
+    """``v_mfma_scale_f32_<shape>_f8f6f4``: ``c + (a * 2^(scale_a-127)) @ (b * 2^(scale_b-127))``
+    for one wave. 16x16x128 per lane l: A row l%16, K (l//16)*32 .. +32 (fp4: an int32x4, element
+    2j in the low nibble of byte j); Bt col l%16, same K; D as 16x16x32; ``scale_*`` is a 32-bit
+    value whose byte ``opsel_*`` is the E8M0 scale of the lane's 32-element K block."""
+    try:
+        intrin, c_ty = MFMA_SCALE[shape]
+    except KeyError:
+        raise ValueError(f"unsupported scaled MFMA {shape}; known: {sorted(MFMA_SCALE)}") from None
+    return call_llvm_pure_intrin(intrin, a, b, c, MX_FORMAT[fmt_a], MX_FORMAT[fmt_b], opsel_a, scale_a,
+                                 opsel_b, scale_b, ty=c_ty, loc=loc)
+
+
+def mfma_scale_acc(shape, a, b, c, scale_a, scale_b, fmt_a="fp4", fmt_b="fp4", opsel_a=0, opsel_b=0,
+                   wait=False, *, loc: Location = UNKNOWN_LOC):
+    """``mfma_scale`` that accumulates in place: inline asm with the accumulator tied to the
+    result in AGPRs. LLVM selects ``v_mfma_scale_*`` only with dst != srcC, so a kernel holding
+    many accumulators needs a second register set and spills / copies them (I-027); aiter's
+    hand-written kernels accumulate in place like this. Operand layouts as ``mfma_scale``.
+
+    LLVM's hazard recognizer does not see inside the asm: the result must not be read outside
+    an MFMA (e.g. ``v_accvgpr_read``) until the MFMA has written it back. ``wait=True`` appends
+    the wait inside the same asm block (a separate ``s_nop`` asm statement may be reordered)."""
+    try:
+        _, c_ty = MFMA_SCALE[shape]
+    except KeyError:
+        raise ValueError(f"unsupported scaled MFMA {shape}; known: {sorted(MFMA_SCALE)}") from None
+    text = (f"v_mfma_scale_f32_{shape}_f8f6f4 $0, $1, $2, $0, $3, $4 "
+            f"op_sel:[{opsel_a & 1},{opsel_b & 1},0] op_sel_hi:[{opsel_a >> 1},{opsel_b >> 1},0] "
+            f"cbsz:{MX_FORMAT[fmt_a]} blgp:{MX_FORMAT[fmt_b]}")
+    if wait:
+        text += "\n\ts_nop 7\n\ts_nop 7\n\ts_nop 7\n\ts_nop 7"
+    return asm(text, "=a,v,v,v,v,0", a, b, scale_a, scale_b, c, ty=c_ty, side_effects=False, loc=loc)
 
 
 # ---------------------------------------------------------------- memory
@@ -210,6 +257,8 @@ def asm(text, constraints, *args, ty="void", side_effects=True, loc: Location = 
 
 __all__ = [
     "MFMA",
+    "MFMA_SCALE",
+    "MX_FORMAT",
     "SG",
     "asm",
     "buffer_load_lds",
@@ -217,6 +266,8 @@ __all__ = [
     "ds_read_tr16_b64",
     "global_load_lds",
     "mfma",
+    "mfma_scale",
+    "mfma_scale_acc",
     "readfirstlane",
     "s_barrier",
     "s_setprio",

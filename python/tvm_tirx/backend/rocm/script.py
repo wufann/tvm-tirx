@@ -30,6 +30,8 @@ class AmdgcnNamespace:
     waitcnt_imm = staticmethod(_amdgcn.waitcnt_imm)
 
     mfma = staticmethod(_auto_emit_void_call(_amdgcn.mfma))
+    mfma_scale = staticmethod(_auto_emit_void_call(_amdgcn.mfma_scale))
+    mfma_scale_acc = staticmethod(_auto_emit_void_call(_amdgcn.mfma_scale_acc))
     global_load_lds = staticmethod(_auto_emit_void_call(_amdgcn.global_load_lds))
     buffer_load_lds = staticmethod(_auto_emit_void_call(_amdgcn.buffer_load_lds))
     ds_read_tr16_b64 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr16_b64))

@@ -240,3 +240,64 @@ def test_buffer_load_lds_dwordx4():
     expect = a_np.copy()
     expect[768:] = 0
     np.testing.assert_array_equal(b.numpy(), expect)
+
+
+FP4_VALUES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], "float32")
+
+
+@pytest.mark.gpu
+@requires_gfx950
+@pytest.mark.parametrize("inplace", [False, True])
+def test_mfma_scale_16x16x128_fp4(inplace):
+    """MXFP4 block-scaled MFMA: fp4 e2m1 codes (low nibble = even element) and E8M0 scales;
+    inplace = the tied-AGPR inline-asm form (mfma_scale_acc), scales from byte 1 via opsel."""
+    rng = np.random.default_rng(0)
+    a_codes = rng.integers(0, 16, (16, 128)).astype(np.uint8)
+    b_codes = rng.integers(0, 16, (16, 128)).astype(np.uint8)
+    a_scale = rng.integers(120, 134, (16, 4)).astype(np.uint8)  # E8M0, one per 32 K
+    b_scale = rng.integers(120, 134, (16, 4)).astype(np.uint8)
+    pack = lambda c: (c[:, 0::2] | (c[:, 1::2] << 4)).astype(np.uint8)  # noqa: E731
+    deq = lambda c, s: FP4_VALUES[c] * np.repeat(2.0 ** (s.astype(np.float32) - 127), 32, axis=1)  # noqa: E731
+
+    @T.function
+    def func(A: T.Tensor((256,), "int32"), B: T.Tensor((256,), "int32"), SA: T.Tensor((64,), "uint8"),
+             SB: T.Tensor((64,), "uint8"), C: T.Tensor((256,), "float32")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as l:
+                acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
+                # row l%16: 64 bytes = 16 int32; lane's 32 fp4 = 16 bytes = 4 int32 at (l//16)*4
+                if inplace:
+                    for i in range(4):
+                        acc[i] = T.float32(0)
+                    acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma_scale_acc(
+                        "16x16x128",
+                        A[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
+                        B[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
+                        acc[T.Ramp(0, 1, 4)],
+                        T.shift_left(T.Cast("int32", SA[(l % 16) * 4 + l // 16]), 8),
+                        T.shift_left(T.Cast("int32", SB[(l % 16) * 4 + l // 16]), 8),
+                        opsel_a=1, opsel_b=1, wait=True,
+                    )
+                else:
+                    acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma_scale(
+                        "16x16x128",
+                        A[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
+                        B[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
+                        T.Broadcast(T.float32(0), 4),
+                        T.Cast("int32", SA[(l % 16) * 4 + l // 16]),
+                        T.Cast("int32", SB[(l % 16) * 4 + l // 16]),
+                    )
+                for i in range(4):
+                    C[((l // 16) * 4 + i) * 16 + l % 16] = acc[i]
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in device_asm(f)
+    if inplace:
+        assert re.search(r"v_mfma_scale_f32_16x16x128_f8f6f4 (a\[\d+:\d+\]), .*, \1, .*op_sel:\[1,1,0\]", device_asm(f))
+    dev = tvm_tirx.rocm(0)
+    c = tvm_tirx.runtime.tensor(np.zeros(256, "float32"), dev)
+    f(tvm_tirx.runtime.tensor(pack(a_codes).view(np.int32).reshape(-1), dev),
+      tvm_tirx.runtime.tensor(pack(b_codes).view(np.int32).reshape(-1), dev),
+      tvm_tirx.runtime.tensor(a_scale.reshape(-1), dev), tvm_tirx.runtime.tensor(b_scale.reshape(-1), dev), c)
+    ref = deq(a_codes, a_scale) @ deq(b_codes, b_scale).T
+    np.testing.assert_allclose(c.numpy().reshape(16, 16), ref, rtol=1e-5, atol=1e-5 * np.abs(ref).max())
