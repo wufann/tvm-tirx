@@ -133,6 +133,13 @@ TVM_TIRX_DLL const Op& amdgcn_buffer_load_op();
 TVM_TIRX_DLL const Op& amdgcn_buffer_store_op();
 
 /*!
+ * \brief gfx950 v_permlane{16,32}_swap_b32: returns the new (vdst, vsrc) as a 2-vector.
+ * - args[0]: a (vdst), args[1]: b (vsrc), args[2]: width (16 or 32),
+ *   args[3]: fi, args[4]: bound_ctrl (constants).
+ */
+TVM_TIRX_DLL const Op& amdgcn_permlane_swap_op();
+
+/*!
  * \brief Invoke a pure GLSL450 SPIR-V intrinsic.
  *
  * Arguments, in order:

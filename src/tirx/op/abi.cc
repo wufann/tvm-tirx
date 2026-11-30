@@ -189,6 +189,21 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .expose();
 }
 
+const Op& amdgcn_permlane_swap_op() {
+  static const Op op = Op::Get("tirx.amdgcn_permlane_swap");
+  return op;
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tirx.amdgcn_permlane_swap")
+      .signature(sig::arg("a", "First register (vdst)."), sig::arg("b", "Second register (vsrc)."),
+                 sig::arg<IntExpr>("width", "16 or 32."),
+                 sig::arg<IntExpr>("fi", "Fetch inactive."),
+                 sig::arg<IntExpr>("bound_ctrl", "Bound control."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+}
+
 const Op& call_spirv_pure_glsl450_op() {
   static const Op op = Op::Get("tirx.call_spirv_pure_glsl450");
   return op;

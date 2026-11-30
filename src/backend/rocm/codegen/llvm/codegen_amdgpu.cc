@@ -294,6 +294,9 @@ class CodeGenAMDGPU : public CodeGenLLVM {
     if (op->op.same_as(tirx::amdgcn_buffer_store_op())) {
       return CreateBufferStore(op);
     }
+    if (op->op.same_as(tirx::amdgcn_permlane_swap_op())) {
+      return CreatePermlaneSwap(op);
+    }
     return CodeGenLLVM::CreateIntrinsic(op);
   }
 
@@ -364,6 +367,41 @@ class CodeGenAMDGPU : public CodeGenLLVM {
           builder_->CreateSExtOrTrunc(MakeValue(op->args[i]), fty->getParamType(i - 1)));
     }
     return builder_->CreateCall(load, call_args);
+  }
+
+  // {vdst_new, vsrc_new} = llvm.amdgcn.permlane{16,32}.swap(vdst, vsrc, fi, bound_ctrl),
+  // returned to TIR as a 2-vector of the operand type.
+  llvm::Value* CreatePermlaneSwap(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+    auto imm = [&](size_t i) {
+      const auto* v = op->args[i].as<IntImmObj>();
+      TVM_FFI_ICHECK(v) << "permlane swap: argument " << i << " must be a constant";
+      return v->value.as<int64_t>().value();
+    };
+    int64_t width = imm(2);
+    TVM_FFI_ICHECK(width == 16 || width == 32) << "permlane swap width must be 16 or 32";
+    llvm::LLVMContext& ctx = *llvm_target_->GetContext();
+    llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+    llvm::Type* i1 = llvm::Type::getInt1Ty(ctx);
+    llvm::Value* a = MakeValue(op->args[0]);
+    llvm::Value* b = MakeValue(op->args[1]);
+    llvm::Type* elem = a->getType();
+    if (elem != i32) a = builder_->CreateBitCast(a, i32);
+    if (b->getType() != i32) b = builder_->CreateBitCast(b, i32);
+    llvm::Function* f = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+        module_.get(),
+        width == 16 ? llvm::Intrinsic::amdgcn_permlane16_swap
+                    : llvm::Intrinsic::amdgcn_permlane32_swap,
+        {}));
+    llvm::Value* res = builder_->CreateCall(f, {a, b, llvm::ConstantInt::get(i1, imm(3) != 0),
+                                                llvm::ConstantInt::get(i1, imm(4) != 0)});
+    llvm::Value* out = llvm::PoisonValue::get(llvm::FixedVectorType::get(elem, 2));
+    for (unsigned i = 0; i < 2; ++i) {
+      llvm::Value* v = builder_->CreateExtractValue(res, {i});
+      if (elem != i32) v = builder_->CreateBitCast(v, elem);
+      out = builder_->CreateInsertElement(out, v, builder_->getInt32(i));
+    }
+    return out;
   }
 
   llvm::Value* CreateBufferStore(const CallObj* op) {

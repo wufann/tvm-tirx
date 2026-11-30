@@ -367,6 +367,165 @@ def sched_group_barrier(mask, size, sync_id=0, *, loc: Location = UNKNOWN_LOC):
 # ---------------------------------------------------------------- lanes / conversion
 
 
+def _dtype(value):
+    return str(value.ty.dtype)
+
+
+class DPP:
+    """``update_dpp`` control values (CDNA ISA "DPP_Cntl"); a row is 16 lanes."""
+
+    WAVE_SHL1 = 0x130  # lane n <- n + 1, lane 63 -> bound_ctrl
+    WAVE_ROL1 = 0x134  # lane n <- n + 1, lane 63 <- 0
+    WAVE_SHR1 = 0x138  # lane n <- n - 1, lane 0 -> bound_ctrl
+    WAVE_ROR1 = 0x13C  # lane n <- n - 1, lane 0 <- 63
+    ROW_MIRROR = 0x140  # lane n <- 15 - (n & 15) within its row
+    ROW_HALF_MIRROR = 0x141  # lane n <- 7 - (n & 7) within each 8 lanes
+    ROW_BCAST15 = 0x142  # lanes n > 15 <- lane 15 of the previous row (use row_mask 0xA)
+    ROW_BCAST31 = 0x143  # lanes n > 31 <- lane 31 (use row_mask 0xC)
+
+    @staticmethod
+    def quad_perm(a, b, c, d):
+        """Lane 4q + i <- lane 4q + (a, b, c, d)[i]."""
+        if not all(0 <= x <= 3 for x in (a, b, c, d)):
+            raise ValueError("quad_perm selectors are 0..3")
+        return a | (b << 2) | (c << 4) | (d << 6)
+
+    @staticmethod
+    def _row(base, n):
+        if not 1 <= n <= 15:
+            raise ValueError(f"row shift / rotate amount must be 1..15, got {n}")
+        return base + n
+
+    @staticmethod
+    def row_shl(n):
+        """Lane n <- n + k within its row; the last k lanes of a row get bound_ctrl."""
+        return DPP._row(0x100, n)
+
+    @staticmethod
+    def row_shr(n):
+        """Lane n <- n - k within its row; the first k lanes of a row get bound_ctrl."""
+        return DPP._row(0x110, n)
+
+    @staticmethod
+    def row_ror(n):
+        """Lane n <- (n - k) mod 16 within its row (rotate right)."""
+        return DPP._row(0x120, n)
+
+
+def update_dpp(
+    old, src, ctrl, row_mask=0xF, bank_mask=0xF, bound_ctrl=False, *, loc: Location = UNKNOWN_LOC
+):
+    """``v_mov_b32_dpp``: each lane reads ``src`` from the lane ``ctrl`` (``DPP``) selects.
+
+    Lanes of rows / banks masked off by ``row_mask`` / ``bank_mask`` keep ``old``; a lane whose
+    source lane is out of range gets 0 with ``bound_ctrl``, else keeps ``old``. 32-bit values.
+    """
+    from tvm_tirx.tirx import const  # pylint: disable=import-outside-toplevel
+
+    return call_llvm_intrin(
+        "llvm.amdgcn.update.dpp",
+        old,
+        src,
+        ctrl,
+        row_mask,
+        bank_mask,
+        const(bool(bound_ctrl), "bool"),
+        ty=_dtype(src),
+        loc=loc,
+    )
+
+
+def ds_bpermute(addr, value, *, loc: Location = UNKNOWN_LOC):
+    """``ds_bpermute_b32`` (pull): lane i gets ``value`` of lane ``addr_i / 4`` (mod 64).
+
+    Uses the LDS crossbar but no LDS memory; tracked by lgkmcnt. 32-bit values.
+    """
+    return call_llvm_intrin("llvm.amdgcn.ds.bpermute", addr, value, ty=_dtype(value), loc=loc)
+
+
+def ds_permute(addr, value, *, loc: Location = UNKNOWN_LOC):
+    """``ds_permute_b32`` (push): lane i writes its ``value`` to lane ``addr_i / 4``."""
+    return call_llvm_intrin("llvm.amdgcn.ds.permute", addr, value, ty=_dtype(value), loc=loc)
+
+
+def ds_swizzle(value, pattern, *, loc: Location = UNKNOWN_LOC):
+    """``ds_swizzle_b32`` with an immediate ``pattern`` (CDNA ISA DS_SWIZZLE_B32): bit 15 set =
+    full permute within groups of 4 lanes; clear = ``((lane & and) | or) ^ xor`` within groups of
+    32, with and/or/xor masks in bits [4:0] / [9:5] / [14:10]. See ``swizzle_bitmask``."""
+    return call_llvm_intrin("llvm.amdgcn.ds.swizzle", value, pattern, ty=_dtype(value), loc=loc)
+
+
+def swizzle_bitmask(and_mask=0x1F, or_mask=0, xor_mask=0):
+    """``ds_swizzle`` pattern of the 32-lane bitmask mode (e.g. ``xor_mask=1``: swap neighbours)."""
+    if not all(0 <= m <= 0x1F for m in (and_mask, or_mask, xor_mask)):
+        raise ValueError("swizzle masks are 5-bit")
+    return and_mask | (or_mask << 5) | (xor_mask << 10)
+
+
+def permlane16_swap(a, b, fi=False, bound_ctrl=False, *, loc: Location = UNKNOWN_LOC):
+    """``v_permlane16_swap_b32`` (gfx950): the odd rows (16 lanes) of ``a`` swap with the even
+    rows of ``b``; returns the new ``(a, b)`` as a 2-vector."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    return call_intrin(
+        "tirx.amdgcn_permlane_swap",
+        a,
+        b,
+        16,
+        int(bool(fi)),
+        int(bool(bound_ctrl)),
+        ty=f"{_dtype(a)}x2",
+        loc=loc,
+    )
+
+
+def permlane32_swap(a, b, fi=False, bound_ctrl=False, *, loc: Location = UNKNOWN_LOC):
+    """``v_permlane32_swap_b32`` (gfx950): lanes 32..63 of ``a`` swap with lanes 0..31 of
+    ``b``; returns the new ``(a, b)`` as a 2-vector."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    return call_intrin(
+        "tirx.amdgcn_permlane_swap",
+        a,
+        b,
+        32,
+        int(bool(fi)),
+        int(bool(bound_ctrl)),
+        ty=f"{_dtype(a)}x2",
+        loc=loc,
+    )
+
+
+def readlane(value, lane, *, loc: Location = UNKNOWN_LOC):
+    """``v_readlane_b32``: ``value`` of lane ``lane`` (uniform), as a uniform value."""
+    return call_llvm_intrin("llvm.amdgcn.readlane", value, lane, ty=_dtype(value), loc=loc)
+
+
+def writelane(value, lane, old, *, loc: Location = UNKNOWN_LOC):
+    """``v_writelane_b32``: ``old`` with lane ``lane`` replaced by the uniform ``value``."""
+    return call_llvm_intrin("llvm.amdgcn.writelane", value, lane, old, ty=_dtype(old), loc=loc)
+
+
+def exp2(x, *, loc: Location = UNKNOWN_LOC):
+    """``v_exp_f32``: 2^x (hardware approximation, ~1 ulp)."""
+    return call_llvm_pure_intrin("llvm.amdgcn.exp2", x, ty=_dtype(x), loc=loc)
+
+
+def log2(x, *, loc: Location = UNKNOWN_LOC):
+    """``v_log_f32``: log2(x) (hardware approximation)."""
+    return call_llvm_pure_intrin("llvm.amdgcn.log", x, ty=_dtype(x), loc=loc)
+
+
+def rcp(x, *, loc: Location = UNKNOWN_LOC):
+    """``v_rcp_f32``: 1/x (hardware approximation, ~1 ulp)."""
+    return call_llvm_pure_intrin("llvm.amdgcn.rcp", x, ty=_dtype(x), loc=loc)
+
+
+def rsq(x, *, loc: Location = UNKNOWN_LOC):
+    """``v_rsq_f32``: 1/sqrt(x) (hardware approximation)."""
+    return call_llvm_pure_intrin("llvm.amdgcn.rsq", x, ty=_dtype(x), loc=loc)
+
+
 def readfirstlane(value, *, loc: Location = UNKNOWN_LOC):
     """``v_readfirstlane_b32``: the value of the first active lane, as a uniform value."""
     return call_llvm_intrin("llvm.amdgcn.readfirstlane", value, ty="int32", loc=loc)
@@ -385,6 +544,7 @@ def asm(text, constraints, *args, ty="void", side_effects=True, loc: Location = 
 
 
 __all__ = [
+    "DPP",
     "MFMA",
     "MFMA_SCALE",
     "MX_FORMAT",
@@ -394,13 +554,23 @@ __all__ = [
     "buffer_load_lds",
     "buffer_store",
     "cvt_pk_bf16_f32",
+    "ds_bpermute",
+    "ds_permute",
     "ds_read_tr16_b64",
+    "ds_swizzle",
+    "exp2",
     "global_load_lds",
     "load",
+    "log2",
     "mfma",
     "mfma_scale",
     "mfma_scale_acc",
+    "permlane16_swap",
+    "permlane32_swap",
+    "rcp",
     "readfirstlane",
+    "readlane",
+    "rsq",
     "s_barrier",
     "s_setprio",
     "s_sleep",
@@ -408,5 +578,8 @@ __all__ = [
     "sched_barrier",
     "sched_group_barrier",
     "store",
+    "swizzle_bitmask",
+    "update_dpp",
     "waitcnt_imm",
+    "writelane",
 ]

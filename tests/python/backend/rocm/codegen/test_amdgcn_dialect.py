@@ -435,3 +435,195 @@ def test_explicit_memory_instructions():
     expect = a_np[256:512].copy()
     expect[128:] = 0  # beyond num_records = 512 B = 128 int32
     np.testing.assert_array_equal(out[256:512], expect)
+
+
+@pytest.mark.gpu
+@requires_gfx950
+def test_cross_lane_permutes():
+    """ds_bpermute / ds_permute / ds_swizzle, readlane / writelane, permlane{16,32}_swap."""
+    from tvm_tirx.backend.rocm.amdgcn import swizzle_bitmask
+
+    @T.function
+    def func(
+        A: T.Tensor((64,), "int32"),
+        F: T.Tensor((64,), "float32"),
+        OUT: T.Tensor((9 * 64,), "int32"),
+        OUTF: T.Tensor((64,), "float32"),
+    ):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                pair = T.alloc_tensor(ty_args=[T.Tensor((4,), "int32", scope="local")])
+                OUT[0 * 64 + lane] = T.amdgcn.ds_bpermute((63 - lane) * 4, A[lane])
+                OUT[1 * 64 + lane] = T.amdgcn.ds_permute(((lane + 1) % 64) * 4, A[lane])
+                OUT[2 * 64 + lane] = T.amdgcn.ds_swizzle(A[lane], swizzle_bitmask(xor_mask=1))
+                OUT[3 * 64 + lane] = T.amdgcn.readlane(A[lane], 5)
+                OUT[4 * 64 + lane] = T.amdgcn.writelane(T.int32(-7), 9, A[lane])
+                pair[T.Ramp(0, 1, 2)] = T.amdgcn.permlane32_swap(A[lane], A[lane] + 1000)
+                pair[T.Ramp(2, 1, 2)] = T.amdgcn.permlane16_swap(A[lane], A[lane] + 1000)
+                for i in range(4):
+                    OUT[(5 + i) * 64 + lane] = pair[i]
+                OUTF[lane] = T.amdgcn.ds_bpermute((63 - lane) * 4, F[lane])
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    s = device_asm(f)
+    for ins in (
+        "ds_bpermute_b32",
+        "ds_permute_b32",
+        "ds_swizzle_b32",
+        "v_readlane_b32",
+        "v_writelane_b32",
+        "v_permlane32_swap_b32",
+        "v_permlane16_swap_b32",
+    ):
+        assert ins in s, ins
+    dev = tvm_tirx.rocm(0)
+    a = np.arange(64, dtype="int32") * 3 + 1
+    fl = np.random.uniform(-1, 1, 64).astype("float32")
+    o = tvm_tirx.runtime.tensor(np.zeros(9 * 64, "int32"), dev)
+    of = tvm_tirx.runtime.tensor(np.zeros(64, "float32"), dev)
+    f(tvm_tirx.runtime.tensor(a, dev), tvm_tirx.runtime.tensor(fl, dev), o, of)
+    out = o.numpy().reshape(9, 64)
+    lanes = np.arange(64)
+    b = a + 1000
+    np.testing.assert_array_equal(out[0], a[63 - lanes])  # pull
+    np.testing.assert_array_equal(out[1], a[(lanes - 1) % 64])  # push to lane + 1
+    np.testing.assert_array_equal(out[2], a[lanes ^ 1])
+    np.testing.assert_array_equal(out[3], np.full(64, a[5]))
+    np.testing.assert_array_equal(out[4], np.where(lanes == 9, -7, a))
+    # permlane32: a's lanes 32..63 <-> b's lanes 0..31
+    np.testing.assert_array_equal(out[5], np.concatenate([a[:32], b[:32]]))
+    np.testing.assert_array_equal(out[6], np.concatenate([a[32:], b[32:]]))
+    # permlane16: odd rows of a <-> even rows of b
+    r = lambda x, i: x[16 * i : 16 * i + 16]  # noqa: E731
+    np.testing.assert_array_equal(out[7], np.concatenate([r(a, 0), r(b, 0), r(a, 2), r(b, 2)]))
+    np.testing.assert_array_equal(out[8], np.concatenate([r(a, 1), r(b, 1), r(a, 3), r(b, 3)]))
+    np.testing.assert_array_equal(of.numpy(), fl[63 - lanes])
+
+
+DPP_CASES = [
+    # (name, ctrl, row_mask, bound_ctrl, model(src, old) -> dst)
+    (
+        "row_shr1_bound",
+        lambda D: D.row_shr(1),
+        0xF,
+        True,
+        lambda s, o, n: np.where(n % 16 >= 1, s[n - 1], 0),
+    ),
+    (
+        "row_shr1_old",
+        lambda D: D.row_shr(1),
+        0xF,
+        False,
+        lambda s, o, n: np.where(n % 16 >= 1, s[n - 1], o),
+    ),
+    (
+        "row_ror4",
+        lambda D: D.row_ror(4),
+        0xF,
+        False,
+        lambda s, o, n: np.where(n % 16 >= 4, s[n - 4], s[(n + 12) % 64]),
+    ),
+    (
+        "quad_perm_rev",
+        lambda D: D.quad_perm(3, 2, 1, 0),
+        0xF,
+        False,
+        lambda s, o, n: s[(n & ~3) + 3 - (n & 3)],
+    ),
+    (
+        "row_mirror",
+        lambda D: D.ROW_MIRROR,
+        0xF,
+        False,
+        lambda s, o, n: s[(n & ~15) + 15 - (n & 15)],
+    ),
+    ("wave_shr1", lambda D: D.WAVE_SHR1, 0xF, True, lambda s, o, n: np.where(n > 0, s[n - 1], 0)),
+    (
+        "row_bcast15",
+        lambda D: D.ROW_BCAST15,
+        0xA,
+        False,
+        lambda s, o, n: np.where((n // 16) % 2 == 1, s[(n & 0x30) - 1], o),
+    ),
+]
+
+
+@pytest.mark.gpu
+@requires_gfx950
+@pytest.mark.parametrize("case", DPP_CASES, ids=[c[0] for c in DPP_CASES])
+def test_update_dpp(case):
+    from tvm_tirx.backend.rocm.amdgcn import DPP
+
+    _, ctrl, row_mask, bound, model = case
+
+    @T.function
+    def func(A: T.Tensor((64,), "int32"), OUT: T.Tensor((64,), "int32")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                OUT[lane] = T.amdgcn.update_dpp(
+                    T.int32(-1), A[lane], ctrl(DPP), row_mask, 0xF, bound
+                )
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    dev = tvm_tirx.rocm(0)
+    a = np.arange(64, dtype="int32") * 7 + 3
+    o = tvm_tirx.runtime.tensor(np.zeros(64, "int32"), dev)
+    f(tvm_tirx.runtime.tensor(a, dev), o)
+    lanes = np.arange(64)
+    np.testing.assert_array_equal(o.numpy(), model(a, np.full(64, -1), lanes))
+
+
+@pytest.mark.gpu
+@requires_gfx950
+def test_row_max_by_dpp_rotates():
+    """Max over each 16-lane row (an MFMA output row) in four row_ror steps; every lane ends
+    with its row's max -- the softmax row reduction of attention."""
+    from tvm_tirx.backend.rocm.amdgcn import DPP
+
+    @T.function
+    def func(X: T.Tensor((64,), "float32"), OUT: T.Tensor((64,), "float32")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                m = T.alloc_tensor(ty_args=[T.Tensor((1,), "float32", scope="local")])
+                m[0] = X[lane]
+                # rotate by 8, 4, 2, 1 within the row (the parser takes no Python-list loops)
+                m[0] = T.max(m[0], T.amdgcn.update_dpp(m[0], m[0], DPP.row_ror(8)))
+                m[0] = T.max(m[0], T.amdgcn.update_dpp(m[0], m[0], DPP.row_ror(4)))
+                m[0] = T.max(m[0], T.amdgcn.update_dpp(m[0], m[0], DPP.row_ror(2)))
+                m[0] = T.max(m[0], T.amdgcn.update_dpp(m[0], m[0], DPP.row_ror(1)))
+                OUT[lane] = m[0]
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    assert "row_ror:8" in device_asm(f)
+    dev = tvm_tirx.rocm(0)
+    x = np.random.uniform(-10, 10, 64).astype("float32")
+    o = tvm_tirx.runtime.tensor(np.zeros(64, "float32"), dev)
+    f(tvm_tirx.runtime.tensor(x, dev), o)
+    np.testing.assert_array_equal(o.numpy(), np.repeat(x.reshape(4, 16).max(axis=1), 16))
+
+
+@pytest.mark.gpu
+@requires_gfx950
+def test_transcendentals():
+    @T.function
+    def func(X: T.Tensor((64,), "float32"), OUT: T.Tensor((4 * 64,), "float32")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                OUT[0 * 64 + lane] = T.amdgcn.exp2(X[lane] - T.float32(4))
+                OUT[1 * 64 + lane] = T.amdgcn.log2(X[lane])
+                OUT[2 * 64 + lane] = T.amdgcn.rcp(X[lane])
+                OUT[3 * 64 + lane] = T.amdgcn.rsq(X[lane])
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    s = device_asm(f)
+    for ins in ("v_exp_f32", "v_log_f32", "v_rcp_f32", "v_rsq_f32"):
+        assert ins in s, ins
+    dev = tvm_tirx.rocm(0)
+    x = np.random.uniform(0.1, 8, 64).astype("float32")
+    o = tvm_tirx.runtime.tensor(np.zeros(4 * 64, "float32"), dev)
+    f(tvm_tirx.runtime.tensor(x, dev), o)
+    out = o.numpy().reshape(4, 64)
+    np.testing.assert_allclose(out[0], np.exp2(x - 4), rtol=1e-6)
+    np.testing.assert_allclose(out[1], np.log2(x), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(out[2], 1 / x, rtol=1e-6)
+    np.testing.assert_allclose(out[3], 1 / np.sqrt(x), rtol=1e-6)

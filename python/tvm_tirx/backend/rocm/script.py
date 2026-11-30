@@ -27,6 +27,8 @@ class AmdgcnNamespace:
 
     MFMA = _amdgcn.MFMA
     SG = _amdgcn.SG
+    DPP = _amdgcn.DPP
+    swizzle_bitmask = staticmethod(_amdgcn.swizzle_bitmask)
     waitcnt_imm = staticmethod(_amdgcn.waitcnt_imm)
 
     mfma = staticmethod(_auto_emit_void_call(_amdgcn.mfma))
@@ -46,6 +48,18 @@ class AmdgcnNamespace:
     sched_barrier = staticmethod(_auto_emit_void_call(_amdgcn.sched_barrier))
     sched_group_barrier = staticmethod(_auto_emit_void_call(_amdgcn.sched_group_barrier))
     readfirstlane = staticmethod(_auto_emit_void_call(_amdgcn.readfirstlane))
+    readlane = staticmethod(_auto_emit_void_call(_amdgcn.readlane))
+    writelane = staticmethod(_auto_emit_void_call(_amdgcn.writelane))
+    update_dpp = staticmethod(_auto_emit_void_call(_amdgcn.update_dpp))
+    ds_bpermute = staticmethod(_auto_emit_void_call(_amdgcn.ds_bpermute))
+    ds_permute = staticmethod(_auto_emit_void_call(_amdgcn.ds_permute))
+    ds_swizzle = staticmethod(_auto_emit_void_call(_amdgcn.ds_swizzle))
+    permlane16_swap = staticmethod(_auto_emit_void_call(_amdgcn.permlane16_swap))
+    permlane32_swap = staticmethod(_auto_emit_void_call(_amdgcn.permlane32_swap))
+    exp2 = staticmethod(_auto_emit_void_call(_amdgcn.exp2))
+    log2 = staticmethod(_auto_emit_void_call(_amdgcn.log2))
+    rcp = staticmethod(_auto_emit_void_call(_amdgcn.rcp))
+    rsq = staticmethod(_auto_emit_void_call(_amdgcn.rsq))
     cvt_pk_bf16_f32 = staticmethod(_auto_emit_void_call(_amdgcn.cvt_pk_bf16_f32))
     asm = staticmethod(_auto_emit_void_call(_amdgcn.asm))
 
