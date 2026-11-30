@@ -98,6 +98,41 @@ TVM_TIRX_DLL const Op& call_llvm_inline_asm_op();
 TVM_TIRX_DLL const Op& amdgcn_buffer_load_lds_op();
 
 /*!
+ * \brief AMDGPU load of the call's result type through a typed pointer.
+ *
+ * Lowered to one LLVM load in the pointer's address space (LDS -> ds_read_b*,
+ * global -> global_load_dword*), aligned to the access size (at most 16 bytes).
+ * LLVM still sees a memory access and inserts the waits its uses require.
+ * - args[0]: ptr, Address to load from.
+ * - args[1]: nontemporal, Non-zero marks the access nontemporal.
+ */
+TVM_TIRX_DLL const Op& amdgcn_load_op();
+
+/*!
+ * \brief AMDGPU store through a typed pointer (ds_write_b* / global_store_dword*).
+ * - args[0]: ptr, Address to store to.
+ * - args[1]: value, Value to store; its width is the access size.
+ * - args[2]: nontemporal, Non-zero marks the access nontemporal.
+ */
+TVM_TIRX_DLL const Op& amdgcn_store_op();
+
+/*!
+ * \brief buffer_load_dword* into VGPRs through a raw buffer resource over
+ * [base, base + num_records); out-of-range lanes read zero.
+ * - args[0]: base, args[1]: num_records, args[2]: voffset (per lane, bytes),
+ *   args[3]: soffset (uniform, bytes), args[4]: aux (cache policy bits).
+ */
+TVM_TIRX_DLL const Op& amdgcn_buffer_load_op();
+
+/*!
+ * \brief buffer_store_dword* from VGPRs through a raw buffer resource over
+ * [base, base + num_records); out-of-range lanes store nothing.
+ * - args[0]: base, args[1]: num_records, args[2]: value, args[3]: voffset,
+ *   args[4]: soffset, args[5]: aux.
+ */
+TVM_TIRX_DLL const Op& amdgcn_buffer_store_op();
+
+/*!
  * \brief Invoke a pure GLSL450 SPIR-V intrinsic.
  *
  * Arguments, in order:

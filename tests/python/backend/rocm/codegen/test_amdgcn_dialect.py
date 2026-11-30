@@ -68,18 +68,23 @@ def test_mfma_bf16(shape):
     kseg = 64 // m  # lanes groups along k
 
     @T.function
-    def func(A: T.Tensor((m * k,), "int16"), Bt: T.Tensor((m * k,), "int16"), C: T.Tensor((m * m,), "float32")):
+    def func(
+        A: T.Tensor((m * k,), "int16"),
+        Bt: T.Tensor((m * k,), "int16"),
+        C: T.Tensor((m * m,), "float32"),
+    ):
         with T.launch_thread("blockIdx.x", 1) as bx:
-            with T.launch_thread("threadIdx.x", 64) as l:
+            with T.launch_thread("threadIdx.x", 64) as lane:
                 acc = T.alloc_tensor(ty_args=[T.Tensor((nacc,), "float32", scope="local")])
                 acc[T.Ramp(0, 1, nacc)] = T.amdgcn.mfma(
-                    shape, "bf16",
-                    A[T.Ramp((l % m) * k + (l // m) * 8, 1, 8)],
-                    Bt[T.Ramp((l % m) * k + (l // m) * 8, 1, 8)],
+                    shape,
+                    "bf16",
+                    A[T.Ramp((lane % m) * k + (lane // m) * 8, 1, 8)],
+                    Bt[T.Ramp((lane % m) * k + (lane // m) * 8, 1, 8)],
                     T.Broadcast(T.float32(0), nacc),
                 )
                 for i in range(nacc):
-                    C[((i // 4) * 4 * kseg + (l // m) * 4 + i % 4) * m + l % m] = acc[i]
+                    C[((i // 4) * 4 * kseg + (lane // m) * 4 + i % 4) * m + lane % m] = acc[i]
 
     f = tvm_tirx.compile(func, target=TARGET)
     assert f"v_mfma_f32_{shape}_bf16" in device_asm(f)
@@ -87,7 +92,11 @@ def test_mfma_bf16(shape):
     b, b_bits = bf16_bits(np.random.uniform(-1, 1, (m, k)))
     dev = tvm_tirx.rocm(0)
     c = tvm_tirx.runtime.tensor(np.zeros(m * m, "float32"), dev)
-    f(tvm_tirx.runtime.tensor(a_bits.reshape(-1), dev), tvm_tirx.runtime.tensor(b_bits.reshape(-1), dev), c)
+    f(
+        tvm_tirx.runtime.tensor(a_bits.reshape(-1), dev),
+        tvm_tirx.runtime.tensor(b_bits.reshape(-1), dev),
+        c,
+    )
     np.testing.assert_allclose(c.numpy().reshape(m, m), a @ b.T, rtol=1e-4, atol=1e-4)
 
 
@@ -97,12 +106,12 @@ def test_global_load_lds_dwordx4():
     @T.function
     def func(A: T.Tensor((512,), "int16"), B: T.Tensor((512,), "int16")):
         with T.launch_thread("blockIdx.x", 1) as bx:
-            with T.launch_thread("threadIdx.x", 64) as l:
+            with T.launch_thread("threadIdx.x", 64) as lane:
                 S = T.alloc_tensor(ty_args=[T.Tensor((512,), "int16", scope="shared")])
-                T.amdgcn.global_load_lds(T.address_of(A[l * 8]), T.address_of(S[0]), 16)
+                T.amdgcn.global_load_lds(T.address_of(A[lane * 8]), T.address_of(S[0]), 16)
                 T.amdgcn.s_waitcnt(vmcnt=0)
                 for i in range(8):
-                    B[l * 8 + i] = S[l * 8 + i]
+                    B[lane * 8 + i] = S[lane * 8 + i]
 
     f = tvm_tirx.compile(func, target=TARGET)
     assert "global_load_lds_dwordx4" in device_asm(f)
@@ -119,8 +128,8 @@ def test_inline_asm_cvt_pk_bf16():
     @T.function
     def func(A: T.Tensor((128,), "float32"), B: T.Tensor((64,), "int32")):
         with T.launch_thread("blockIdx.x", 1) as bx:
-            with T.launch_thread("threadIdx.x", 64) as l:
-                B[l] = T.amdgcn.cvt_pk_bf16_f32(A[2 * l], A[2 * l + 1])
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                B[lane] = T.amdgcn.cvt_pk_bf16_f32(A[2 * lane], A[2 * lane + 1])
 
     f = tvm_tirx.compile(func, target=TARGET)
     assert "v_cvt_pk_bf16_f32" in device_asm(f)
@@ -135,8 +144,8 @@ def test_inline_asm_cvt_pk_bf16():
 def test_inline_asm_bad_constraint():
     @T.function
     def func(B: T.Tensor((64,), "int32")):
-        with T.launch_thread("threadIdx.x", 64) as l:
-            B[l] = T.call_llvm_inline_asm("v_mov_b32 $0, $1", "=v", l, ty="int32")
+        with T.launch_thread("threadIdx.x", 64) as lane:
+            B[lane] = T.call_llvm_inline_asm("v_mov_b32 $0, $1", "=v", lane, ty="int32")
 
     with pytest.raises(Exception, match="inline asm"):
         tvm_tirx.compile(func, target=TARGET)
@@ -147,18 +156,23 @@ def test_schedule_hints_in_isa():
     kt_n, k = 8, 256
 
     @T.function
-    def func(A: T.Tensor((16 * k,), "int16"), Bt: T.Tensor((16 * k,), "int16"), C: T.Tensor((256,), "float32")):
+    def func(
+        A: T.Tensor((16 * k,), "int16"),
+        Bt: T.Tensor((16 * k,), "int16"),
+        C: T.Tensor((256,), "float32"),
+    ):
         with T.launch_thread("blockIdx.x", 1) as bx:
-            with T.launch_thread("threadIdx.x", 64) as l:
+            with T.launch_thread("threadIdx.x", 64) as lane:
                 acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
                 for i in range(4):
                     acc[i] = T.float32(0)
                 T.amdgcn.s_setprio(1)
                 for kt in T.unroll(kt_n):
                     acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma(
-                        "16x16x32", "bf16",
-                        A[T.Ramp((l % 16) * k + kt * 32 + (l // 16) * 8, 1, 8)],
-                        Bt[T.Ramp((l % 16) * k + kt * 32 + (l // 16) * 8, 1, 8)],
+                        "16x16x32",
+                        "bf16",
+                        A[T.Ramp((lane % 16) * k + kt * 32 + (lane // 16) * 8, 1, 8)],
+                        Bt[T.Ramp((lane % 16) * k + kt * 32 + (lane // 16) * 8, 1, 8)],
                         acc[T.Ramp(0, 1, 4)],
                     )
                 for kt in T.unroll(kt_n):
@@ -166,10 +180,14 @@ def test_schedule_hints_in_isa():
                     T.amdgcn.sched_group_barrier(SG.MFMA, 1, 0)
                 T.amdgcn.s_setprio(0)
                 for i in range(4):
-                    C[((l // 16) * 4 + i) * 16 + l % 16] = acc[i]
+                    C[((lane // 16) * 4 + i) * 16 + lane % 16] = acc[i]
 
     s = device_asm(tvm_tirx.compile(func, target=TARGET))
-    ops = [l.split()[0] for l in s.splitlines() if re.match(r"\s+(global_load|v_mfma|s_setprio)", l)]
+    ops = [
+        line.split()[0]
+        for line in s.splitlines()
+        if re.match(r"\s+(global_load|v_mfma|s_setprio)", line)
+    ]
     seq = "".join({"global_load_dwordx4": "L", "s_setprio": "P"}.get(o, "M") for o in ops)
     assert seq.count("M") == kt_n and seq.startswith("P") and seq.endswith("P")
     assert "LLMLLM" in seq, seq
@@ -177,30 +195,35 @@ def test_schedule_hints_in_isa():
 
 def _mfma_acc_kernel(fn_attrs):
     @T.function
-    def func(A: T.Tensor((512,), "int16"), Bt: T.Tensor((512,), "int16"), C: T.Tensor((256,), "float32")):
+    def func(
+        A: T.Tensor((512,), "int16"), Bt: T.Tensor((512,), "int16"), C: T.Tensor((256,), "float32")
+    ):
         T.func_attr(fn_attrs)
         with T.launch_thread("blockIdx.x", 1) as bx:
-            with T.launch_thread("threadIdx.x", 64) as l:
+            with T.launch_thread("threadIdx.x", 64) as lane:
                 acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
                 acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma(
-                    "16x16x32", "bf16",
-                    A[T.Ramp((l % 16) * 32 + (l // 16) * 8, 1, 8)],
-                    Bt[T.Ramp((l % 16) * 32 + (l // 16) * 8, 1, 8)],
+                    "16x16x32",
+                    "bf16",
+                    A[T.Ramp((lane % 16) * 32 + (lane // 16) * 8, 1, 8)],
+                    Bt[T.Ramp((lane % 16) * 32 + (lane // 16) * 8, 1, 8)],
                     T.Broadcast(T.float32(0), 4),
                 )
                 for i in range(4):
-                    C[((l // 16) * 4 + i) * 16 + l % 16] = acc[i]
+                    C[((lane // 16) * 4 + i) * 16 + lane % 16] = acc[i]
 
     return func
 
 
 def test_llvm_options_force_agpr_mfma_form():
-    """target llvm-options + rocm.llvm_fn_attrs select the AGPR form of MFMA, scoped to one build."""
+    """target llvm-options + rocm.llvm_fn_attrs select the AGPR MFMA form, scoped to one build."""
     agpr_func = _mfma_acc_kernel({"rocm.llvm_fn_attrs": {"amdgpu-agpr-alloc": "256"}})
     target = {**TARGET, "llvm-options": ["amdgpu-mfma-vgpr-form=0"]}
     s = device_asm(tvm_tirx.compile(agpr_func, target=target))
     assert re.search(r"v_mfma_f32_16x16x32_bf16 a\[", s), "expected an AGPR accumulator"
-    assert '"amdgpu-agpr-alloc"="256"' in tvm_tirx.compile(agpr_func, target=target).mod.imports[0].inspect_source("hip")
+    assert '"amdgpu-agpr-alloc"="256"' in tvm_tirx.compile(agpr_func, target=target).mod.imports[
+        0
+    ].inspect_source("hip")
     # the option is reset after the build: the default heuristics pick the VGPR form again
     s = device_asm(tvm_tirx.compile(_mfma_acc_kernel({}), target=TARGET))
     assert re.search(r"v_mfma_f32_16x16x32_bf16 v\[", s)
@@ -208,7 +231,9 @@ def test_llvm_options_force_agpr_mfma_form():
 
 def test_llvm_options_unknown_rejected():
     with pytest.raises(Exception, match="Unknown LLVM option"):
-        tvm_tirx.compile(_mfma_acc_kernel({}), target={**TARGET, "llvm-options": ["no-such-option=1"]})
+        tvm_tirx.compile(
+            _mfma_acc_kernel({}), target={**TARGET, "llvm-options": ["no-such-option=1"]}
+        )
 
 
 @pytest.mark.gpu
@@ -219,16 +244,17 @@ def test_buffer_load_lds_dwordx4():
     @T.function
     def func(A: T.Tensor((1024,), "int16"), B: T.Tensor((1024,), "int16")):
         with T.launch_thread("blockIdx.x", 1) as bx:
-            with T.launch_thread("threadIdx.x", 64) as l:
+            with T.launch_thread("threadIdx.x", 64) as lane:
                 S = T.alloc_tensor(ty_args=[T.Tensor((1024,), "int16", scope="shared")])
                 for j in range(2):
                     # 2 x 1 KB rows of 64 lanes x 16 B; soffset moves to the second half of A,
                     # whose resource covers only 1.5 KB -> the last 512 B read as zero
-                    T.amdgcn.buffer_load_lds(T.address_of(A[0]), 1536, T.address_of(S[j * 512]),
-                                             l * 16, j * 1024)
+                    T.amdgcn.buffer_load_lds(
+                        T.address_of(A[0]), 1536, T.address_of(S[j * 512]), lane * 16, j * 1024
+                    )
                 T.amdgcn.s_waitcnt(vmcnt=0)
                 for i in range(16):
-                    B[l * 16 + i] = S[l * 16 + i]
+                    B[lane * 16 + i] = S[lane * 16 + i]
 
     f = tvm_tirx.compile(func, target=TARGET)
     s = device_asm(f)
@@ -260,44 +286,108 @@ def test_mfma_scale_16x16x128_fp4(inplace):
     deq = lambda c, s: FP4_VALUES[c] * np.repeat(2.0 ** (s.astype(np.float32) - 127), 32, axis=1)  # noqa: E731
 
     @T.function
-    def func(A: T.Tensor((256,), "int32"), B: T.Tensor((256,), "int32"), SA: T.Tensor((64,), "uint8"),
-             SB: T.Tensor((64,), "uint8"), C: T.Tensor((256,), "float32")):
+    def func(
+        A: T.Tensor((256,), "int32"),
+        B: T.Tensor((256,), "int32"),
+        SA: T.Tensor((64,), "uint8"),
+        SB: T.Tensor((64,), "uint8"),
+        C: T.Tensor((256,), "float32"),
+    ):
         with T.launch_thread("blockIdx.x", 1) as bx:
-            with T.launch_thread("threadIdx.x", 64) as l:
+            with T.launch_thread("threadIdx.x", 64) as lane:
                 acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
-                # row l%16: 64 bytes = 16 int32; lane's 32 fp4 = 16 bytes = 4 int32 at (l//16)*4
+                # row lane%16: 64 bytes = 16 int32; the lane's 32 fp4 = 16 bytes = 4 int32
+                # at (lane//16)*4
                 if inplace:
                     for i in range(4):
                         acc[i] = T.float32(0)
                     acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma_scale_acc(
                         "16x16x128",
-                        A[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
-                        B[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
+                        A[T.Ramp((lane % 16) * 16 + (lane // 16) * 4, 1, 4)],
+                        B[T.Ramp((lane % 16) * 16 + (lane // 16) * 4, 1, 4)],
                         acc[T.Ramp(0, 1, 4)],
-                        T.shift_left(T.Cast("int32", SA[(l % 16) * 4 + l // 16]), 8),
-                        T.shift_left(T.Cast("int32", SB[(l % 16) * 4 + l // 16]), 8),
-                        opsel_a=1, opsel_b=1, wait=True,
+                        T.shift_left(T.Cast("int32", SA[(lane % 16) * 4 + lane // 16]), 8),
+                        T.shift_left(T.Cast("int32", SB[(lane % 16) * 4 + lane // 16]), 8),
+                        opsel_a=1,
+                        opsel_b=1,
+                        wait=True,
                     )
                 else:
                     acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma_scale(
                         "16x16x128",
-                        A[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
-                        B[T.Ramp((l % 16) * 16 + (l // 16) * 4, 1, 4)],
+                        A[T.Ramp((lane % 16) * 16 + (lane // 16) * 4, 1, 4)],
+                        B[T.Ramp((lane % 16) * 16 + (lane // 16) * 4, 1, 4)],
                         T.Broadcast(T.float32(0), 4),
-                        T.Cast("int32", SA[(l % 16) * 4 + l // 16]),
-                        T.Cast("int32", SB[(l % 16) * 4 + l // 16]),
+                        T.Cast("int32", SA[(lane % 16) * 4 + lane // 16]),
+                        T.Cast("int32", SB[(lane % 16) * 4 + lane // 16]),
                     )
                 for i in range(4):
-                    C[((l // 16) * 4 + i) * 16 + l % 16] = acc[i]
+                    C[((lane // 16) * 4 + i) * 16 + lane % 16] = acc[i]
 
     f = tvm_tirx.compile(func, target=TARGET)
     assert "v_mfma_scale_f32_16x16x128_f8f6f4" in device_asm(f)
     if inplace:
-        assert re.search(r"v_mfma_scale_f32_16x16x128_f8f6f4 (a\[\d+:\d+\]), .*, \1, .*op_sel:\[1,1,0\]", device_asm(f))
+        assert re.search(
+            r"v_mfma_scale_f32_16x16x128_f8f6f4 (a\[\d+:\d+\]), .*, \1, .*op_sel:\[1,1,0\]",
+            device_asm(f),
+        )
     dev = tvm_tirx.rocm(0)
     c = tvm_tirx.runtime.tensor(np.zeros(256, "float32"), dev)
-    f(tvm_tirx.runtime.tensor(pack(a_codes).view(np.int32).reshape(-1), dev),
-      tvm_tirx.runtime.tensor(pack(b_codes).view(np.int32).reshape(-1), dev),
-      tvm_tirx.runtime.tensor(a_scale.reshape(-1), dev), tvm_tirx.runtime.tensor(b_scale.reshape(-1), dev), c)
+    f(
+        tvm_tirx.runtime.tensor(pack(a_codes).view(np.int32).reshape(-1), dev),
+        tvm_tirx.runtime.tensor(pack(b_codes).view(np.int32).reshape(-1), dev),
+        tvm_tirx.runtime.tensor(a_scale.reshape(-1), dev),
+        tvm_tirx.runtime.tensor(b_scale.reshape(-1), dev),
+        c,
+    )
     ref = deq(a_codes, a_scale) @ deq(b_codes, b_scale).T
-    np.testing.assert_allclose(c.numpy().reshape(16, 16), ref, rtol=1e-5, atol=1e-5 * np.abs(ref).max())
+    np.testing.assert_allclose(
+        c.numpy().reshape(16, 16), ref, rtol=1e-5, atol=1e-5 * np.abs(ref).max()
+    )
+
+
+@pytest.mark.gpu
+@requires_gfx950
+def test_explicit_memory_instructions():
+    """load / store: 16-byte global and LDS accesses; buffer_load / buffer_store to VGPRs."""
+
+    @T.function
+    def func(A: T.Tensor((2048,), "int32"), B: T.Tensor((2048,), "int32")):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                S = T.alloc_tensor(ty_args=[T.Tensor((256,), "int32", scope="shared")])
+                v = T.alloc_tensor(ty_args=[T.Tensor((4,), "int32", scope="local")])
+                # global -> VGPR -> LDS -> VGPR -> global, 16 B per lane
+                v[T.Ramp(0, 1, 4)] = T.amdgcn.load(T.address_of(A[lane * 4]), "int32x4")
+                T.amdgcn.store(T.address_of(S[((lane + 1) % 64) * 4]), v[T.Ramp(0, 1, 4)])
+                T.amdgcn.s_waitcnt(lgkmcnt=0)
+                T.amdgcn.s_barrier()
+                v[T.Ramp(0, 1, 4)] = T.amdgcn.load(T.address_of(S[lane * 4]), "int32x4")
+                T.amdgcn.store(T.address_of(B[lane * 4]), v[T.Ramp(0, 1, 4)], nt=True)
+                # buffer path over the second KB of A; the resource covers its first 512 B
+                v[T.Ramp(0, 1, 4)] = T.amdgcn.buffer_load(
+                    T.address_of(A[256]), 512, lane * 16, 0, ty="int32x4"
+                )
+                T.amdgcn.buffer_store(T.address_of(B[256]), 4096, v[T.Ramp(0, 1, 4)], lane * 16)
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    s = device_asm(f)
+    for pattern in (
+        r"global_load_dwordx4 ",
+        r"ds_write_b128 ",
+        r"ds_read_b128 ",
+        r"global_store_dwordx4 .* nt",
+        r"buffer_load_dwordx4 v\[\d+:\d+\], v\d+, s\[\d+:\d+\], 0 offen",
+        r"buffer_store_dwordx4 v\[\d+:\d+\], v\d+, s\[\d+:\d+\], 0 offen",
+    ):
+        assert re.search(pattern, s), (pattern, s[-3000:])
+    dev = tvm_tirx.rocm(0)
+    a_np = np.random.randint(-(2**31), 2**31 - 1, 2048).astype("int32")
+    b = tvm_tirx.runtime.tensor(np.zeros(2048, "int32"), dev)
+    f(tvm_tirx.runtime.tensor(a_np, dev), b)
+    out = b.numpy()
+    # lane l read the 16 B lane lane-1 wrote to LDS
+    np.testing.assert_array_equal(out[:256], np.roll(a_np[:256].reshape(64, 4), 1, axis=0).ravel())
+    expect = a_np[256:512].copy()
+    expect[128:] = 0  # beyond num_records = 512 B = 128 int32
+    np.testing.assert_array_equal(out[256:512], expect)

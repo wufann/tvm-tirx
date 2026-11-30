@@ -282,18 +282,64 @@ class CodeGenAMDGPU : public CodeGenLLVM {
     if (op->op.same_as(tirx::amdgcn_buffer_load_lds_op())) {
       return CreateBufferLoadLDS(op);
     }
+    if (op->op.same_as(tirx::amdgcn_load_op())) {
+      return CreateMemLoad(op);
+    }
+    if (op->op.same_as(tirx::amdgcn_store_op())) {
+      return CreateMemStore(op);
+    }
+    if (op->op.same_as(tirx::amdgcn_buffer_load_op())) {
+      return CreateBufferLoad(op);
+    }
+    if (op->op.same_as(tirx::amdgcn_buffer_store_op())) {
+      return CreateBufferStore(op);
+    }
     return CodeGenLLVM::CreateIntrinsic(op);
   }
 
-  // buffer_load_dword* ... lds through a raw buffer resource built from a global pointer.
-  // The resource is a pure function of (base, num_records), so LLVM keeps it in SGPRs and
-  // hoists it out of loops; only the 32-bit voffset is per lane.
-  llvm::Value* CreateBufferLoadLDS(const CallObj* op) {
-    const ffi::Array<Expr>& args = op->args;
-    TVM_FFI_ICHECK_EQ(args.size(), 8U);
-    llvm::Value* base = MakeValue(args[0]);
-    llvm::Value* num_records = MakeValue(args[1]);
-    llvm::Value* lds = MakeValue(args[2]);
+  // Natural alignment of an access of `ty`, capped at the 16-byte maximum access width.
+  llvm::Align AccessAlign(llvm::Type* ty) {
+    uint64_t bytes = module_->getDataLayout().getTypeStoreSize(ty).getFixedValue();
+    uint64_t align = 1;
+    while (align < bytes && align < 16) align <<= 1;
+    return llvm::Align(align);
+  }
+
+  void MarkNontemporal(llvm::Instruction* inst, const Expr& flag) {
+    const auto* imm = flag.as<IntImmObj>();
+    TVM_FFI_ICHECK(imm) << "nontemporal flag must be a constant";
+    if (imm->value == 0) return;
+    llvm::LLVMContext& ctx = *llvm_target_->GetContext();
+    llvm::Metadata* one =
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 1));
+    inst->setMetadata(llvm::LLVMContext::MD_nontemporal, llvm::MDNode::get(ctx, {one}));
+  }
+
+  // One load / store of the access type in the pointer's address space: LLVM selects
+  // ds_read_b* / ds_write_b* for LDS and global_load / global_store for global memory.
+  llvm::Value* CreateMemLoad(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
+    llvm::Type* ty = GetLLVMType(op->ty);
+    llvm::Value* ptr = MakeValue(op->args[0]);
+    llvm::LoadInst* load = builder_->CreateAlignedLoad(ty, ptr, AccessAlign(ty));
+    MarkNontemporal(load, op->args[1]);
+    return load;
+  }
+
+  llvm::Value* CreateMemStore(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 3U);
+    llvm::Value* ptr = MakeValue(op->args[0]);
+    llvm::Value* value = MakeValue(op->args[1]);
+    llvm::StoreInst* store =
+        builder_->CreateAlignedStore(value, ptr, AccessAlign(value->getType()));
+    MarkNontemporal(store, op->args[2]);
+    return store;
+  }
+
+  // Raw buffer resource over [base, base + num_records), stride 0.
+  llvm::Value* MakeBufferRsrc(const Expr& base_expr, const Expr& num_records_expr) {
+    llvm::Value* base = MakeValue(base_expr);
+    llvm::Value* num_records = MakeValue(num_records_expr);
     llvm::Type* rsrc_ty = llvm::PointerType::get(*llvm_target_->GetContext(), 8);
     llvm::Function* make_rsrc = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
         module_.get(), llvm::Intrinsic::amdgcn_make_buffer_rsrc, {rsrc_ty, base->getType()}));
@@ -302,13 +348,54 @@ class CodeGenAMDGPU : public CodeGenLLVM {
     // dword3 for CDNA3/CDNA4 raw buffers (CK's CK_BUFFER_RESOURCE_3RD_DWORD for gfx9)
     llvm::Value* flags = llvm::ConstantInt::get(mk_ty->getParamType(3), 0x00020000);
     llvm::Value* stride = llvm::ConstantInt::get(mk_ty->getParamType(1), 0);
-    llvm::Value* rsrc = builder_->CreateCall(make_rsrc, {base, stride, num_records, flags});
+    return builder_->CreateCall(make_rsrc, {base, stride, num_records, flags});
+  }
+
+  llvm::Value* CreateBufferLoad(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+    llvm::Type* ty = GetLLVMType(op->ty);
+    llvm::Value* rsrc = MakeBufferRsrc(op->args[0], op->args[1]);
+    llvm::Function* load = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+        module_.get(), llvm::Intrinsic::amdgcn_raw_ptr_buffer_load, {ty}));
+    llvm::FunctionType* fty = load->getFunctionType();
+    std::vector<llvm::Value*> call_args = {rsrc};
+    for (size_t i = 2; i < 5; ++i) {
+      call_args.push_back(
+          builder_->CreateSExtOrTrunc(MakeValue(op->args[i]), fty->getParamType(i - 1)));
+    }
+    return builder_->CreateCall(load, call_args);
+  }
+
+  llvm::Value* CreateBufferStore(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 6U);
+    llvm::Value* rsrc = MakeBufferRsrc(op->args[0], op->args[1]);
+    llvm::Value* value = MakeValue(op->args[2]);
+    llvm::Function* store = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+        module_.get(), llvm::Intrinsic::amdgcn_raw_ptr_buffer_store, {value->getType()}));
+    llvm::FunctionType* fty = store->getFunctionType();
+    std::vector<llvm::Value*> call_args = {value, rsrc};
+    for (size_t i = 3; i < 6; ++i) {
+      call_args.push_back(
+          builder_->CreateSExtOrTrunc(MakeValue(op->args[i]), fty->getParamType(i - 1)));
+    }
+    return builder_->CreateCall(store, call_args);
+  }
+
+  // buffer_load_dword* ... lds through a raw buffer resource built from a global pointer.
+  // The resource is a pure function of (base, num_records), so LLVM keeps it in SGPRs and
+  // hoists it out of loops; only the 32-bit voffset is per lane.
+  llvm::Value* CreateBufferLoadLDS(const CallObj* op) {
+    const ffi::Array<Expr>& args = op->args;
+    TVM_FFI_ICHECK_EQ(args.size(), 8U);
+    llvm::Value* rsrc = MakeBufferRsrc(args[0], args[1]);
+    llvm::Value* lds = MakeValue(args[2]);
     llvm::Function* load_lds = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
         module_.get(), llvm::Intrinsic::amdgcn_raw_ptr_buffer_load_lds, {}));
     llvm::FunctionType* ld_ty = load_lds->getFunctionType();
     std::vector<llvm::Value*> call_args = {rsrc, lds};
     for (size_t i = 3; i < 8; ++i) {
-      call_args.push_back(builder_->CreateSExtOrTrunc(MakeValue(args[i]), ld_ty->getParamType(i - 1)));
+      call_args.push_back(
+          builder_->CreateSExtOrTrunc(MakeValue(args[i]), ld_ty->getParamType(i - 1)));
     }
     return builder_->CreateCall(load_lds, call_args);
   }

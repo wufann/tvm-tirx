@@ -136,6 +136,59 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .expose();
 }
 
+const Op& amdgcn_load_op() {
+  static const Op op = Op::Get("tirx.amdgcn_load");
+  return op;
+}
+
+const Op& amdgcn_store_op() {
+  static const Op op = Op::Get("tirx.amdgcn_store");
+  return op;
+}
+
+const Op& amdgcn_buffer_load_op() {
+  static const Op op = Op::Get("tirx.amdgcn_buffer_load");
+  return op;
+}
+
+const Op& amdgcn_buffer_store_op() {
+  static const Op op = Op::Get("tirx.amdgcn_buffer_store");
+  return op;
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  // Memory instructions are opaque to TIR: they must not be CSE'd or moved across barriers.
+  OpDef("tirx.amdgcn_load")
+      .signature(sig::arg("ptr", "Address to load from."),
+                 sig::arg<IntExpr>("nontemporal", "Non-zero marks the access nontemporal."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+  OpDef("tirx.amdgcn_store")
+      .signature(sig::arg("ptr", "Address to store to."), sig::arg("value", "Value to store."),
+                 sig::arg<IntExpr>("nontemporal", "Non-zero marks the access nontemporal."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .expose();
+  OpDef("tirx.amdgcn_buffer_load")
+      .signature(sig::arg("base", "Global pointer the buffer resource starts at."),
+                 sig::arg<IntExpr>("num_records", "Resource size in bytes."),
+                 sig::arg<IntExpr>("voffset", "Per-lane byte offset."),
+                 sig::arg<IntExpr>("soffset", "Uniform byte offset."),
+                 sig::arg<IntExpr>("aux", "Cache policy bits."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+  OpDef("tirx.amdgcn_buffer_store")
+      .signature(sig::arg("base", "Global pointer the buffer resource starts at."),
+                 sig::arg<IntExpr>("num_records", "Resource size in bytes."),
+                 sig::arg("value", "Value to store."),
+                 sig::arg<IntExpr>("voffset", "Per-lane byte offset."),
+                 sig::arg<IntExpr>("soffset", "Uniform byte offset."),
+                 sig::arg<IntExpr>("aux", "Cache policy bits."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .expose();
+}
+
 const Op& call_spirv_pure_glsl450_op() {
   static const Op op = Op::Get("tirx.call_spirv_pure_glsl450");
   return op;

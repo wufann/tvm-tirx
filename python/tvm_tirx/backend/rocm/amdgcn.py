@@ -50,26 +50,41 @@ class MfmaEntry:
 # as Bt = NxK, D = MxN); "verified" entries are checked against torch in the tests.
 MFMA = {
     ("16x16x32", "bf16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.16x16x32.bf16", "int16x8", "int16x8", "float32x4",
+        "llvm.amdgcn.mfma.f32.16x16x32.bf16",
+        "int16x8",
+        "int16x8",
+        "float32x4",
         "A: row l%16, k (l//16)*8..+8; Bt: col l%16, same k; D: col l%16, rows (l//16)*4..+4",
         verified=True,
     ),
     ("32x32x16", "bf16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.32x32x16.bf16", "int16x8", "int16x8", "float32x16",
+        "llvm.amdgcn.mfma.f32.32x32x16.bf16",
+        "int16x8",
+        "int16x8",
+        "float32x16",
         "A: row l%32, k (l//32)*8..+8; Bt: col l%32, same k; "
         "D[i]: col l%32, row (i//4)*8 + (l//32)*4 + i%4",
         verified=True,
     ),
     ("16x16x32", "f16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.16x16x32.f16", "float16x8", "float16x8", "float32x4",
+        "llvm.amdgcn.mfma.f32.16x16x32.f16",
+        "float16x8",
+        "float16x8",
+        "float32x4",
         "as 16x16x32 bf16",
     ),
     ("32x32x16", "f16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.32x32x16.f16", "float16x8", "float16x8", "float32x16",
+        "llvm.amdgcn.mfma.f32.32x32x16.f16",
+        "float16x8",
+        "float16x8",
+        "float32x16",
         "as 32x32x16 bf16",
     ),
     ("16x16x32", "fp8"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8", "int64", "int64", "float32x4",
+        "llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
+        "int64",
+        "int64",
+        "float32x4",
         "A: row l%16, k (l//16)*8..+8 (8 x fp8 in an i64)",
     ),
 }
@@ -125,8 +140,20 @@ def mfma(shape, dtype, a, b, c, cbsz=0, abid=0, blgp=0, *, loc: Location = UNKNO
     return call_llvm_pure_intrin(e.intrinsic, a, b, c, cbsz, abid, blgp, ty=e.c_ty, loc=loc)
 
 
-def mfma_scale(shape, a, b, c, scale_a, scale_b, fmt_a="fp4", fmt_b="fp4", opsel_a=0, opsel_b=0, *,
-               loc: Location = UNKNOWN_LOC):
+def mfma_scale(
+    shape,
+    a,
+    b,
+    c,
+    scale_a,
+    scale_b,
+    fmt_a="fp4",
+    fmt_b="fp4",
+    opsel_a=0,
+    opsel_b=0,
+    *,
+    loc: Location = UNKNOWN_LOC,
+):
     """``v_mfma_scale_f32_<shape>_f8f6f4``: ``c + (a * 2^(scale_a-127)) @ (b * 2^(scale_b-127))``
     for one wave. 16x16x128 per lane l: A row l%16, K (l//16)*32 .. +32 (fp4: an int32x4, element
     2j in the low nibble of byte j); Bt col l%16, same K; D as 16x16x32; ``scale_*`` is a 32-bit
@@ -135,12 +162,37 @@ def mfma_scale(shape, a, b, c, scale_a, scale_b, fmt_a="fp4", fmt_b="fp4", opsel
         intrin, c_ty = MFMA_SCALE[shape]
     except KeyError:
         raise ValueError(f"unsupported scaled MFMA {shape}; known: {sorted(MFMA_SCALE)}") from None
-    return call_llvm_pure_intrin(intrin, a, b, c, MX_FORMAT[fmt_a], MX_FORMAT[fmt_b], opsel_a, scale_a,
-                                 opsel_b, scale_b, ty=c_ty, loc=loc)
+    return call_llvm_pure_intrin(
+        intrin,
+        a,
+        b,
+        c,
+        MX_FORMAT[fmt_a],
+        MX_FORMAT[fmt_b],
+        opsel_a,
+        scale_a,
+        opsel_b,
+        scale_b,
+        ty=c_ty,
+        loc=loc,
+    )
 
 
-def mfma_scale_acc(shape, a, b, c, scale_a, scale_b, fmt_a="fp4", fmt_b="fp4", opsel_a=0, opsel_b=0,
-                   wait=False, *, loc: Location = UNKNOWN_LOC):
+def mfma_scale_acc(
+    shape,
+    a,
+    b,
+    c,
+    scale_a,
+    scale_b,
+    fmt_a="fp4",
+    fmt_b="fp4",
+    opsel_a=0,
+    opsel_b=0,
+    wait=False,
+    *,
+    loc: Location = UNKNOWN_LOC,
+):
     """``mfma_scale`` that accumulates in place: inline asm with the accumulator tied to the
     result in AGPRs. LLVM selects ``v_mfma_scale_*`` only with dst != srcC, so a kernel holding
     many accumulators needs a second register set and spills / copies them (I-027); aiter's
@@ -153,12 +205,16 @@ def mfma_scale_acc(shape, a, b, c, scale_a, scale_b, fmt_a="fp4", fmt_b="fp4", o
         _, c_ty = MFMA_SCALE[shape]
     except KeyError:
         raise ValueError(f"unsupported scaled MFMA {shape}; known: {sorted(MFMA_SCALE)}") from None
-    text = (f"v_mfma_scale_f32_{shape}_f8f6f4 $0, $1, $2, $0, $3, $4 "
-            f"op_sel:[{opsel_a & 1},{opsel_b & 1},0] op_sel_hi:[{opsel_a >> 1},{opsel_b >> 1},0] "
-            f"cbsz:{MX_FORMAT[fmt_a]} blgp:{MX_FORMAT[fmt_b]}")
+    text = (
+        f"v_mfma_scale_f32_{shape}_f8f6f4 $0, $1, $2, $0, $3, $4 "
+        f"op_sel:[{opsel_a & 1},{opsel_b & 1},0] op_sel_hi:[{opsel_a >> 1},{opsel_b >> 1},0] "
+        f"cbsz:{MX_FORMAT[fmt_a]} blgp:{MX_FORMAT[fmt_b]}"
+    )
     if wait:
         text += "\n\ts_nop 7\n\ts_nop 7\n\ts_nop 7\n\ts_nop 7"
-    return asm(text, "=a,v,v,v,v,0", a, b, scale_a, scale_b, c, ty=c_ty, side_effects=False, loc=loc)
+    return asm(
+        text, "=a,v,v,v,v,0", a, b, scale_a, scale_b, c, ty=c_ty, side_effects=False, loc=loc
+    )
 
 
 # ---------------------------------------------------------------- memory
@@ -175,8 +231,18 @@ def global_load_lds(src, lds, size=16, offset=0, aux=0, *, loc: Location = UNKNO
     )
 
 
-def buffer_load_lds(base, num_records, lds, voffset, soffset=0, size=16, offset=0, aux=0, *,
-                    loc: Location = UNKNOWN_LOC):
+def buffer_load_lds(
+    base,
+    num_records,
+    lds,
+    voffset,
+    soffset=0,
+    size=16,
+    offset=0,
+    aux=0,
+    *,
+    loc: Location = UNKNOWN_LOC,
+):
     """``buffer_load_dword{,x2,x3,x4} ... lds`` on a raw buffer resource over
     ``[base, base + num_records)``: lane i copies ``size`` bytes from
     ``base + voffset_i + soffset + offset`` to ``lds + offset + i * size``.
@@ -188,8 +254,68 @@ def buffer_load_lds(base, num_records, lds, voffset, soffset=0, size=16, offset=
 
     if size not in (1, 2, 4, 12, 16):
         raise ValueError(f"buffer_load_lds size must be 1, 2, 4, 12 or 16 bytes, got {size}")
-    return call_intrin("tirx.amdgcn_buffer_load_lds", base, num_records, lds, size, voffset,
-                       soffset, offset, aux, ty="void", loc=loc)
+    return call_intrin(
+        "tirx.amdgcn_buffer_load_lds",
+        base,
+        num_records,
+        lds,
+        size,
+        voffset,
+        soffset,
+        offset,
+        aux,
+        ty="void",
+        loc=loc,
+    )
+
+
+def load(ptr, ty, *, nt=False, loc: Location = UNKNOWN_LOC):
+    """One load of ``ty`` from ``ptr`` (``T.address_of(buf[i])``): ``ds_read_b{32,64,128}`` for
+    LDS, ``global_load_dword{,x2,x4}`` for global memory, chosen from the pointer's address space
+    and the access width. ``ptr`` must be aligned to the access size (at most 16 bytes); ``nt``
+    marks the access nontemporal. LLVM still inserts the waits the result's uses require."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    return call_intrin("tirx.amdgcn_load", ptr, int(bool(nt)), ty=ty, loc=loc)
+
+
+def store(ptr, value, *, nt=False, loc: Location = UNKNOWN_LOC):
+    """One store of ``value`` to ``ptr``: ``ds_write_b*`` for LDS, ``global_store_dword*`` for
+    global memory; the value's width is the access size (aligned, at most 16 bytes)."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    return call_intrin("tirx.amdgcn_store", ptr, value, int(bool(nt)), ty="void", loc=loc)
+
+
+def buffer_load(base, num_records, voffset, soffset=0, *, ty, aux=0, loc: Location = UNKNOWN_LOC):
+    """``buffer_load_dword{,x2,x4}`` into VGPRs on a raw buffer resource over
+    ``[base, base + num_records)``: lane i reads ``ty`` at ``base + voffset_i + soffset``;
+    out-of-range lanes read zero. ``aux`` holds the cache-policy bits."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    return call_intrin(
+        "tirx.amdgcn_buffer_load", base, num_records, voffset, soffset, aux, ty=ty, loc=loc
+    )
+
+
+def buffer_store(
+    base, num_records, value, voffset, soffset=0, *, aux=0, loc: Location = UNKNOWN_LOC
+):
+    """``buffer_store_dword{,x2,x4}`` from VGPRs on a raw buffer resource over
+    ``[base, base + num_records)``; out-of-range lanes store nothing."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    return call_intrin(
+        "tirx.amdgcn_buffer_store",
+        base,
+        num_records,
+        value,
+        voffset,
+        soffset,
+        aux,
+        ty="void",
+        loc=loc,
+    )
 
 
 def ds_read_tr16_b64(lds, *, loc: Location = UNKNOWN_LOC):
@@ -246,8 +372,9 @@ def readfirstlane(value, *, loc: Location = UNKNOWN_LOC):
 
 def cvt_pk_bf16_f32(lo, hi, *, loc: Location = UNKNOWN_LOC):
     """``v_cvt_pk_bf16_f32``: round two f32 to bf16 (RNE) and pack them, ``lo`` in bits 15:0."""
-    return asm("v_cvt_pk_bf16_f32 $0, $1, $2", "=v,v,v", lo, hi, ty="int32",
-               side_effects=False, loc=loc)
+    return asm(
+        "v_cvt_pk_bf16_f32 $0, $1, $2", "=v,v,v", lo, hi, ty="int32", side_effects=False, loc=loc
+    )
 
 
 def asm(text, constraints, *args, ty="void", side_effects=True, loc: Location = UNKNOWN_LOC):
@@ -261,10 +388,13 @@ __all__ = [
     "MX_FORMAT",
     "SG",
     "asm",
+    "buffer_load",
     "buffer_load_lds",
+    "buffer_store",
     "cvt_pk_bf16_f32",
     "ds_read_tr16_b64",
     "global_load_lds",
+    "load",
     "mfma",
     "mfma_scale",
     "mfma_scale_acc",
@@ -275,5 +405,6 @@ __all__ = [
     "s_waitcnt",
     "sched_barrier",
     "sched_group_barrier",
+    "store",
     "waitcnt_imm",
 ]
