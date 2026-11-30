@@ -301,6 +301,15 @@ class CodeGenAMDGPU : public CodeGenLLVM {
     if (op->op.same_as(tirx::amdgcn_cvt_pk_bf16_f32_op())) {
       return CreateCvtPkBf16(op);
     }
+    if (op->op.same_as(tirx::amdgcn_atomic_op())) {
+      return CreateAtomicRMW(op);
+    }
+    if (op->op.same_as(tirx::amdgcn_atomic_cas_op())) {
+      return CreateAtomicCas(op);
+    }
+    if (op->op.same_as(tirx::amdgcn_fence_op())) {
+      return builder_->CreateFence(Ordering(op->args[1]), SyncScope(op->args[0]));
+    }
     return CodeGenLLVM::CreateIntrinsic(op);
   }
 
@@ -324,23 +333,102 @@ class CodeGenAMDGPU : public CodeGenLLVM {
 
   // One load / store of the access type in the pointer's address space: LLVM selects
   // ds_read_b* / ds_write_b* for LDS and global_load / global_store for global memory.
+  int64_t ConstArg(const Expr& arg, const char* what) {
+    const auto* imm = arg.as<IntImmObj>();
+    TVM_FFI_ICHECK(imm) << what << " must be a constant";
+    return imm->value.as<int64_t>().value();
+  }
+
+  // Memory-model operands: syncscope wavefront / workgroup / agent / system and ordering
+  // monotonic / acquire / release / acq_rel / seq_cst (codes of tvm_tirx.backend.rocm.amdgcn).
+  llvm::SyncScope::ID SyncScope(const Expr& arg) {
+    static const char* kNames[] = {"wavefront", "workgroup", "agent"};
+    int64_t code = ConstArg(arg, "scope");
+    TVM_FFI_ICHECK(code >= 0 && code <= 3) << "scope code " << code;
+    if (code == 3) return llvm::SyncScope::System;
+    return llvm_target_->GetContext()->getOrInsertSyncScopeID(kNames[code]);
+  }
+
+  llvm::AtomicOrdering Ordering(const Expr& arg) {
+    static const llvm::AtomicOrdering kOrders[] = {
+        llvm::AtomicOrdering::Monotonic, llvm::AtomicOrdering::Acquire,
+        llvm::AtomicOrdering::Release, llvm::AtomicOrdering::AcquireRelease,
+        llvm::AtomicOrdering::SequentiallyConsistent};
+    int64_t code = ConstArg(arg, "order");
+    TVM_FFI_ICHECK(code >= 0 && code <= 4) << "order code " << code;
+    return kOrders[code];
+  }
+
+  // Scoped (atomic) accesses go through an integer of the access width: LLVM atomics take
+  // scalars only, and AMDGPU supports them up to 8 bytes.
+  llvm::Type* AtomicAccessType(llvm::Type* ty) {
+    uint64_t bytes = module_->getDataLayout().getTypeStoreSize(ty).getFixedValue();
+    TVM_FFI_ICHECK(bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8)
+        << "a scoped load / store accesses 1, 2, 4 or 8 bytes, got " << bytes
+        << "; for 16 bytes use buffer_load / buffer_store with aux=CPOL bits";
+    return llvm::Type::getIntNTy(*llvm_target_->GetContext(), bytes * 8);
+  }
+
   llvm::Value* CreateMemLoad(const CallObj* op) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
+    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
     llvm::Type* ty = GetLLVMType(op->ty);
     llvm::Value* ptr = MakeValue(op->args[0]);
-    llvm::LoadInst* load = builder_->CreateAlignedLoad(ty, ptr, AccessAlign(ty));
+    if (ConstArg(op->args[2], "scope") < 0) {
+      llvm::LoadInst* load = builder_->CreateAlignedLoad(ty, ptr, AccessAlign(ty));
+      MarkNontemporal(load, op->args[1]);
+      return load;
+    }
+    llvm::Type* int_ty = AtomicAccessType(ty);
+    llvm::LoadInst* load = builder_->CreateAlignedLoad(int_ty, ptr, AccessAlign(int_ty));
+    load->setAtomic(Ordering(op->args[3]), SyncScope(op->args[2]));
     MarkNontemporal(load, op->args[1]);
-    return load;
+    return builder_->CreateBitCast(load, ty);
   }
 
   llvm::Value* CreateMemStore(const CallObj* op) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 3U);
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
     llvm::Value* ptr = MakeValue(op->args[0]);
     llvm::Value* value = MakeValue(op->args[1]);
+    if (ConstArg(op->args[3], "scope") >= 0) {
+      value = builder_->CreateBitCast(value, AtomicAccessType(value->getType()));
+    }
     llvm::StoreInst* store =
         builder_->CreateAlignedStore(value, ptr, AccessAlign(value->getType()));
+    if (ConstArg(op->args[3], "scope") >= 0) {
+      store->setAtomic(Ordering(op->args[4]), SyncScope(op->args[3]));
+    }
     MarkNontemporal(store, op->args[2]);
     return store;
+  }
+
+  llvm::Value* CreateAtomicRMW(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+    using BinOp = llvm::AtomicRMWInst::BinOp;
+    static const BinOp kOps[] = {BinOp::Add,  BinOp::Sub,  BinOp::And,  BinOp::Or,   BinOp::Xor,
+                                 BinOp::Max,  BinOp::Min,  BinOp::UMax, BinOp::UMin, BinOp::Xchg,
+                                 BinOp::FAdd, BinOp::FMax, BinOp::FMin};
+    int64_t code = ConstArg(op->args[2], "atomic op");
+    TVM_FFI_ICHECK(code >= 0 && code <= 12) << "atomic op code " << code;
+    llvm::Value* ptr = MakeValue(op->args[0]);
+    llvm::Value* value = MakeValue(op->args[1]);
+    return builder_->CreateAtomicRMW(kOps[code], ptr, value, AccessAlign(value->getType()),
+                                     Ordering(op->args[4]), SyncScope(op->args[3]));
+  }
+
+  llvm::Value* CreateAtomicCas(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+    llvm::Value* ptr = MakeValue(op->args[0]);
+    llvm::Value* compare = MakeValue(op->args[1]);
+    llvm::Value* value = MakeValue(op->args[2]);
+    llvm::AtomicOrdering success = Ordering(op->args[4]);
+    // The failure ordering cannot release.
+    llvm::AtomicOrdering failure = success;
+    if (failure == llvm::AtomicOrdering::Release) failure = llvm::AtomicOrdering::Monotonic;
+    if (failure == llvm::AtomicOrdering::AcquireRelease) failure = llvm::AtomicOrdering::Acquire;
+    llvm::Value* pair =
+        builder_->CreateAtomicCmpXchg(ptr, compare, value, AccessAlign(value->getType()), success,
+                                      failure, SyncScope(op->args[3]));
+    return builder_->CreateExtractValue(pair, {0});
   }
 
   // Raw buffer resource over [base, base + num_records), stride 0.

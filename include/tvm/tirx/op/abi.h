@@ -105,6 +105,9 @@ TVM_TIRX_DLL const Op& amdgcn_buffer_load_lds_op();
  * LLVM still sees a memory access and inserts the waits its uses require.
  * - args[0]: ptr, Address to load from.
  * - args[1]: nontemporal, Non-zero marks the access nontemporal.
+ * - args[2]: scope, -1 for a plain load, else an atomic load at syncscope wavefront /
+ *   workgroup / agent / system (0..3; at most 8 bytes).
+ * - args[3]: order, monotonic / acquire / release / acq_rel / seq_cst (0..4).
  */
 TVM_TIRX_DLL const Op& amdgcn_load_op();
 
@@ -113,8 +116,29 @@ TVM_TIRX_DLL const Op& amdgcn_load_op();
  * - args[0]: ptr, Address to store to.
  * - args[1]: value, Value to store; its width is the access size.
  * - args[2]: nontemporal, Non-zero marks the access nontemporal.
+ * - args[3]: scope, args[4]: order, as for amdgcn_load_op.
  */
 TVM_TIRX_DLL const Op& amdgcn_store_op();
+
+/*!
+ * \brief Atomic read-modify-write (LLVM atomicrmw); returns the old value.
+ * - args[0]: ptr, args[1]: value,
+ * - args[2]: op, add / sub / and / or / xor / max / min / umax / umin / xchg / fadd / fmax /
+ *   fmin (0..12),
+ * - args[3]: scope (0..3), args[4]: order (0..4), as for amdgcn_load_op.
+ */
+TVM_TIRX_DLL const Op& amdgcn_atomic_op();
+
+/*!
+ * \brief Atomic compare-and-swap (LLVM cmpxchg); returns the old value.
+ * - args[0]: ptr, args[1]: compare, args[2]: value, args[3]: scope, args[4]: order.
+ */
+TVM_TIRX_DLL const Op& amdgcn_atomic_cas_op();
+
+/*!
+ * \brief Memory fence (LLVM fence). args[0]: scope (0..3), args[1]: order (1..4).
+ */
+TVM_TIRX_DLL const Op& amdgcn_fence_op();
 
 /*!
  * \brief buffer_load_dword* into VGPRs through a raw buffer resource over

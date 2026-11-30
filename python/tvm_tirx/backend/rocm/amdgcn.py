@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from tvm_tirx.ir import const as _const
 from tvm_tirx.ir.location import UNKNOWN_LOC, Location
 from tvm_tirx.tirx.op import call_llvm_inline_asm, call_llvm_intrin, call_llvm_pure_intrin
 
@@ -101,6 +102,38 @@ MFMA_SCALE = {
 }
 # cbsz / blgp operand format codes
 MX_FORMAT = {"fp8": 0, "bf8": 1, "fp6": 2, "bf6": 3, "fp4": 4}
+
+# Memory-model scopes and orderings of atomics, fences and scoped loads / stores (LLVM syncscope
+# "wavefront" / "workgroup" / "agent" / system; "relaxed" is LLVM monotonic).
+SCOPES = {"wavefront": 0, "workgroup": 1, "agent": 2, "system": 3}
+ORDERS = {"relaxed": 0, "acquire": 1, "release": 2, "acq_rel": 3, "seq_cst": 4}
+ATOMIC_OPS = {
+    "add": 0,
+    "sub": 1,
+    "and": 2,
+    "or": 3,
+    "xor": 4,
+    "max": 5,
+    "min": 6,
+    "umax": 7,
+    "umin": 8,
+    "xchg": 9,
+    "fadd": 10,
+    "fmax": 11,
+    "fmin": 12,
+}
+
+
+class CPOL:
+    """Cache-policy bits of ``buffer_load`` / ``buffer_store`` ``aux`` on gfx950 (verified in the
+    generated ISA). Scope bits: workgroup = SC0, agent = SC1, system = SC0 | SC1."""
+
+    SC0 = 1
+    NT = 2
+    SC1 = 16
+    WORKGROUP = SC0
+    AGENT = SC1
+    SYSTEM = SC0 | SC1
 
 
 class SG:
@@ -271,22 +304,113 @@ def buffer_load_lds(
     )
 
 
-def load(ptr, ty, *, nt=False, loc: Location = UNKNOWN_LOC):
+def _scoped(scope, order, allowed, what):
+    """(scope code, order code) of a load / store; scope None is a plain access."""
+    if scope is None:
+        if order != "relaxed":
+            raise ValueError(f"{what}: an ordering needs a scope")
+        return -1, 0
+    if scope not in SCOPES:
+        raise ValueError(f"{what}: scope must be one of {sorted(SCOPES)}, got {scope!r}")
+    if order not in allowed:
+        raise ValueError(f"{what}: order must be one of {allowed}, got {order!r}")
+    return SCOPES[scope], ORDERS[order]
+
+
+def load(ptr, ty, *, nt=False, scope=None, order="relaxed", loc: Location = UNKNOWN_LOC):
     """One load of ``ty`` from ``ptr`` (``T.address_of(buf[i])``): ``ds_read_b{32,64,128}`` for
     LDS, ``global_load_dword{,x2,x4}`` for global memory, chosen from the pointer's address space
     and the access width. ``ptr`` must be aligned to the access size (at most 16 bytes); ``nt``
-    marks the access nontemporal. LLVM still inserts the waits the result's uses require."""
+    marks the access nontemporal. LLVM still inserts the waits the result's uses require.
+
+    ``scope`` ("wavefront" / "workgroup" / "agent" / "system") makes it an atomic load at that
+    scope (accesses of at most 8 bytes): on gfx950 the cache bits become ``sc0`` / ``sc1`` /
+    ``sc0 sc1`` for workgroup / agent / system. ``order="acquire"`` also makes later accesses
+    see what the matching release published (LLVM adds the cache invalidation)."""
     from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
 
-    return call_intrin("tirx.amdgcn_load", ptr, int(bool(nt)), ty=ty, loc=loc)
+    scope_code, order_code = _scoped(scope, order, ("relaxed", "acquire", "seq_cst"), "load")
+    return call_intrin(
+        "tirx.amdgcn_load", ptr, int(bool(nt)), scope_code, order_code, ty=ty, loc=loc
+    )
 
 
-def store(ptr, value, *, nt=False, loc: Location = UNKNOWN_LOC):
+def store(ptr, value, *, nt=False, scope=None, order="relaxed", loc: Location = UNKNOWN_LOC):
     """One store of ``value`` to ``ptr``: ``ds_write_b*`` for LDS, ``global_store_dword*`` for
-    global memory; the value's width is the access size (aligned, at most 16 bytes)."""
+    global memory; the value's width is the access size (aligned, at most 16 bytes).
+
+    ``scope`` / ``order`` as for :func:`load` (``order`` relaxed / release / seq_cst); a release
+    store makes earlier writes visible at that scope first (LLVM adds the write-back)."""
     from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
 
-    return call_intrin("tirx.amdgcn_store", ptr, value, int(bool(nt)), ty="void", loc=loc)
+    scope_code, order_code = _scoped(scope, order, ("relaxed", "release", "seq_cst"), "store")
+    return call_intrin(
+        "tirx.amdgcn_store", ptr, value, int(bool(nt)), scope_code, order_code, ty="void", loc=loc
+    )
+
+
+def atomic(op, ptr, value, *, scope="agent", order="relaxed", loc: Location = UNKNOWN_LOC):
+    """Atomic read-modify-write at ``ptr`` (global or LDS); returns the old value.
+
+    ``op``: add / sub / and / or / xor / max / min / umax / umin / xchg on integers, fadd /
+    fmax / fmin on floats. ``scope`` and ``order`` follow the LLVM AMDGPU memory model: an
+    agent-scope ``release`` writes back this wave's earlier stores (``buffer_wbl2 sc1``) and an
+    ``acquire`` invalidates stale cache lines (``buffer_inv sc1``), so workgroups on different
+    XCDs see each other's data."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    if op not in ATOMIC_OPS:
+        raise ValueError(f"atomic op must be one of {sorted(ATOMIC_OPS)}, got {op!r}")
+    if scope not in SCOPES or order not in ORDERS:
+        raise ValueError(f"atomic: scope {sorted(SCOPES)}, order {sorted(ORDERS)}")
+    if isinstance(value, int):
+        value = _const(value, "int32")
+    dtype = _dtype(value)
+    if op.startswith("f") != dtype.startswith("float"):
+        raise ValueError(f"atomic {op} on a {dtype} value")
+    return call_intrin(
+        "tirx.amdgcn_atomic",
+        ptr,
+        value,
+        ATOMIC_OPS[op],
+        SCOPES[scope],
+        ORDERS[order],
+        ty=dtype,
+        loc=loc,
+    )
+
+
+def atomic_cas(ptr, compare, value, *, scope="agent", order="relaxed", loc: Location = UNKNOWN_LOC):
+    """Atomic compare-and-swap: store ``value`` if ``*ptr == compare``; returns the old value."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    if scope not in SCOPES or order not in ORDERS:
+        raise ValueError(f"atomic_cas: scope {sorted(SCOPES)}, order {sorted(ORDERS)}")
+    if isinstance(compare, int):
+        compare = _const(compare, "int32")
+    if isinstance(value, int):
+        value = _const(value, "int32")
+    return call_intrin(
+        "tirx.amdgcn_atomic_cas",
+        ptr,
+        compare,
+        value,
+        SCOPES[scope],
+        ORDERS[order],
+        ty=_dtype(value),
+        loc=loc,
+    )
+
+
+def fence(order="acq_rel", scope="agent", *, loc: Location = UNKNOWN_LOC):
+    """Memory fence (``acquire`` / ``release`` / ``acq_rel`` / ``seq_cst``) at ``scope``."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    if scope not in SCOPES or order not in ("acquire", "release", "acq_rel", "seq_cst"):
+        raise ValueError(
+            "fence: order acquire / release / acq_rel / seq_cst, scope " + str(sorted(SCOPES))
+        )
+    return call_intrin("tirx.amdgcn_fence", SCOPES[scope], ORDERS[order], ty="void", loc=loc)
 
 
 def buffer_load(base, num_records, voffset, soffset=0, *, ty, aux=0, loc: Location = UNKNOWN_LOC):
@@ -320,9 +444,31 @@ def buffer_store(
     )
 
 
+# Transposing LDS reads (gfx950), measured on MI355X: each lane passes the address of a row of
+# N elements (N = 4 / 8 / 16 / 16 for 16 / 8 / 4 / 6-bit elements); within each 16-lane block
+# starting at lane B, lane l receives, as its element e = 0..N-1, element (l mod N) of the row
+# of lane B + (16 / N) * e + (l mod 16) // N. EXEC must be all ones.
+
+
 def ds_read_tr16_b64(lds, *, loc: Location = UNKNOWN_LOC):
-    """``ds_read_b64_tr_b16``: transposing LDS read of 4 x 16-bit values (gfx950)."""
+    """``ds_read_b64_tr_b16``: transposing LDS read, 4 x 16-bit per lane (see above)."""
     return call_llvm_intrin("llvm.amdgcn.ds.read.tr16.b64", lds, ty="int16x4", loc=loc)
+
+
+def ds_read_tr8_b64(lds, *, loc: Location = UNKNOWN_LOC):
+    """``ds_read_b64_tr_b8``: transposing LDS read, 8 x 8-bit per lane (e.g. fp8 V^T)."""
+    return call_llvm_intrin("llvm.amdgcn.ds.read.tr8.b64", lds, ty="int32x2", loc=loc)
+
+
+def ds_read_tr4_b64(lds, *, loc: Location = UNKNOWN_LOC):
+    """``ds_read_b64_tr_b4``: transposing LDS read, 16 x 4-bit per lane (e.g. fp4)."""
+    return call_llvm_intrin("llvm.amdgcn.ds.read.tr4.b64", lds, ty="int32x2", loc=loc)
+
+
+def ds_read_tr6_b96(lds, *, loc: Location = UNKNOWN_LOC):
+    """``ds_read_b96_tr_b6``: transposing LDS read, 16 x 6-bit per lane (fp6). Each lane's row
+    address must be 16-byte aligned (12-byte strides read wrong data)."""
+    return call_llvm_intrin("llvm.amdgcn.ds.read.tr6.b96", lds, ty="int32x3", loc=loc)
 
 
 # ---------------------------------------------------------------- sync / scheduling

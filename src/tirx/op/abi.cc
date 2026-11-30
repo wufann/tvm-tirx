@@ -160,12 +160,16 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   // Memory instructions are opaque to TIR: they must not be CSE'd or moved across barriers.
   OpDef("tirx.amdgcn_load")
       .signature(sig::arg("ptr", "Address to load from."),
-                 sig::arg<IntExpr>("nontemporal", "Non-zero marks the access nontemporal."))
+                 sig::arg<IntExpr>("nontemporal", "Non-zero marks the access nontemporal."),
+                 sig::arg<IntExpr>("scope", "-1 plain, else atomic load syncscope 0..3."),
+                 sig::arg<IntExpr>("order", "Atomic ordering 0..4."))
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .expose();
   OpDef("tirx.amdgcn_store")
       .signature(sig::arg("ptr", "Address to store to."), sig::arg("value", "Value to store."),
-                 sig::arg<IntExpr>("nontemporal", "Non-zero marks the access nontemporal."))
+                 sig::arg<IntExpr>("nontemporal", "Non-zero marks the access nontemporal."),
+                 sig::arg<IntExpr>("scope", "-1 plain, else atomic store syncscope 0..3."),
+                 sig::arg<IntExpr>("order", "Atomic ordering 0..4."))
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
       .expose();
@@ -184,6 +188,43 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                  sig::arg<IntExpr>("voffset", "Per-lane byte offset."),
                  sig::arg<IntExpr>("soffset", "Uniform byte offset."),
                  sig::arg<IntExpr>("aux", "Cache policy bits."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .expose();
+}
+
+const Op& amdgcn_atomic_op() {
+  static const Op op = Op::Get("tirx.amdgcn_atomic");
+  return op;
+}
+
+const Op& amdgcn_atomic_cas_op() {
+  static const Op op = Op::Get("tirx.amdgcn_atomic_cas");
+  return op;
+}
+
+const Op& amdgcn_fence_op() {
+  static const Op op = Op::Get("tirx.amdgcn_fence");
+  return op;
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tirx.amdgcn_atomic")
+      .signature(sig::arg("ptr", "Address."), sig::arg("value", "Operand."),
+                 sig::arg<IntExpr>("op", "Operation 0..12."),
+                 sig::arg<IntExpr>("scope", "Syncscope 0..3."),
+                 sig::arg<IntExpr>("order", "Ordering 0..4."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+  OpDef("tirx.amdgcn_atomic_cas")
+      .signature(sig::arg("ptr", "Address."), sig::arg("compare", "Expected value."),
+                 sig::arg("value", "New value."), sig::arg<IntExpr>("scope", "Syncscope 0..3."),
+                 sig::arg<IntExpr>("order", "Ordering 0..4."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+  OpDef("tirx.amdgcn_fence")
+      .signature(sig::arg<IntExpr>("scope", "Syncscope 0..3."),
+                 sig::arg<IntExpr>("order", "Ordering 1..4."))
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
       .expose();

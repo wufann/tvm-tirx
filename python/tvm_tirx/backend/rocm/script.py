@@ -28,6 +28,7 @@ class AmdgcnNamespace:
     MFMA = _amdgcn.MFMA
     SG = _amdgcn.SG
     DPP = _amdgcn.DPP
+    CPOL = _amdgcn.CPOL
     swizzle_bitmask = staticmethod(_amdgcn.swizzle_bitmask)
     waitcnt_imm = staticmethod(_amdgcn.waitcnt_imm)
 
@@ -41,6 +42,12 @@ class AmdgcnNamespace:
     buffer_load = staticmethod(_auto_emit_void_call(_amdgcn.buffer_load))
     buffer_store = staticmethod(_auto_emit_void_call(_amdgcn.buffer_store))
     ds_read_tr16_b64 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr16_b64))
+    ds_read_tr8_b64 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr8_b64))
+    ds_read_tr4_b64 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr4_b64))
+    ds_read_tr6_b96 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr6_b96))
+    atomic = staticmethod(_auto_emit_void_call(_amdgcn.atomic))
+    atomic_cas = staticmethod(_auto_emit_void_call(_amdgcn.atomic_cas))
+    fence = staticmethod(_auto_emit_void_call(_amdgcn.fence))
     s_waitcnt = staticmethod(_auto_emit_void_call(_amdgcn.s_waitcnt))
     s_barrier = staticmethod(_auto_emit_void_call(_amdgcn.s_barrier))
     s_setprio = staticmethod(_auto_emit_void_call(_amdgcn.s_setprio))
