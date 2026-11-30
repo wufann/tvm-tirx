@@ -27,6 +27,7 @@
 #include <tvm/ir/expr.h>
 #include <tvm/ir/function.h>
 #include <tvm/ir/prim/op.h>
+#include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/op/gpu.h>
 #include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -304,6 +305,10 @@ class ComputeLegalizer : public StmtExprMutator {
     if (op->op.same_as(tirx::reinterpret_op())) {
       return StmtExprMutator::Mutate_(op, inplace_mode);
     }
+    // Explicit loads return the stored bits; their uses convert them (PromoteToTarget).
+    if (op->op.same_as(tirx::amdgcn_load_op()) || op->op.same_as(tirx::amdgcn_buffer_load_op())) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
     // update normal computations to return f32 instead.
     auto args = op->args.Map([this](const Expr& before) {
       bool is_prim = before.as<PrimExpr>().has_value();
@@ -472,6 +477,7 @@ class ComputeLegalizer : public StmtExprMutator {
     if (const prim::CastObj* cast = value.as<prim::CastObj>()) {
       if (cast->value.ty() == promote_dtype_.WithLanes(value_ty.lanes())) return cast->value;
     }
+    if (HasNativeCast(value_ty)) return cast(value, promote_dtype_.WithLanes(value_ty.lanes()));
     return DTypeConversion(value, promote_dtype_.WithLanes(value_ty.lanes()));
   }
 
@@ -485,8 +491,12 @@ class ComputeLegalizer : public StmtExprMutator {
     PrimType value_ty = value.ty();
     if (value_ty.code() != DLDataTypeCode::kDLFloat) return value;
     TVM_FFI_ICHECK_EQ(value.ty(), this->promote_dtype_.WithLanes(value_ty.lanes()));
+    if (HasNativeCast(dtype)) return cast(value, dtype);
     return DTypeConversion(value, dtype);
   }
+
+  /*! \brief Whether the target converts `dtype` to and from the promoted type itself. */
+  virtual bool HasNativeCast(const PrimType& dtype) const { return false; }
 
   TensorVar GetRemappedTensor(TensorVar buf) {
     auto mapped = VarRemapGet(buf);
@@ -517,7 +527,8 @@ class FP8ComputeLegalizer : public ComputeLegalizer {
  public:
   using ComputeLegalizer::Mutate;
   using ComputeLegalizer::Mutate_;
-  explicit FP8ComputeLegalizer(PrimType promote_dtype) : ComputeLegalizer(promote_dtype) {}
+  explicit FP8ComputeLegalizer(PrimType promote_dtype, bool native_ocp_casts = false)
+      : ComputeLegalizer(promote_dtype), native_ocp_casts_(native_ocp_casts) {}
   Function Legalize(Function func) {
     auto planner = ffi::make_object<FP8ComputeLegalizePlanner>();
     return LegalizeWithPlanner(func, planner.get());
@@ -525,6 +536,15 @@ class FP8ComputeLegalizer : public ComputeLegalizer {
   bool MatchType(const Type& type) const {
     return MatchPrimType(type, [](const PrimType& prim_type) { return IsFloat8Type(prim_type); });
   }
+  bool HasNativeCast(const PrimType& dtype) const final {
+    return native_ocp_casts_ &&
+           dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn, DLDataTypeCode::kDLFloat8_e5m2);
+  }
+
+ private:
+  // Arithmetic is still promoted, but e4m3fn / e5m2 conversions stay casts for the code
+  // generator (see HasNativeFP8Casts).
+  bool native_ocp_casts_;
 };
 
 /*!
@@ -767,6 +787,16 @@ bool CheckDataTypeSupport(const Target& target, const std::string& support_func_
   return has_native_support;
 }
 
+// gfx950 converts the OCP fp8 formats (e4m3fn, e5m2) to and from f32 in hardware. The AMDGPU
+// code generator lowers fp8 casts itself (other fp8 formats through DTypeConversion), so
+// FP8ComputeLegalize keeps those conversions as casts (arithmetic is still promoted) and fp8
+// storage is kept.
+bool HasNativeFP8Casts(const Target& target) {
+  if (target->kind->name != "rocm") return false;
+  auto mcpu = target->GetAttr<ffi::String>("mcpu");
+  return mcpu.has_value() && std::string(mcpu.value()).rfind("gfx950", 0) == 0;
+}
+
 Pass BF16ComputeLegalize() {
   auto pass_func = [](Function f, IRModule m, PassContext ctx) {
     auto opt_target = f->GetAttr(tvm::attr::kTarget);
@@ -808,7 +838,9 @@ Pass FP8ComputeLegalize(ffi::String promote_dtype) {
         CheckDataTypeSupport(opt_target.value(), "tvm.support.nvcc.supports_fp8")) {
       return f;
     }
-    return ffi::make_object<FP8ComputeLegalizer>(PrimType(ffi::StringToDLDataType(promote_dtype)))
+    bool native = opt_target.has_value() && HasNativeFP8Casts(opt_target.value());
+    return ffi::make_object<FP8ComputeLegalizer>(PrimType(ffi::StringToDLDataType(promote_dtype)),
+                                                 native)
         ->Legalize(f);
   };
   return CreateFunctionPass(pass_func, 0, "tirx.FP8ComputeLegalize");
@@ -823,7 +855,8 @@ Pass FP8StorageLegalize() {
   auto pass_func = [=](Function f, IRModule m, PassContext ctx) {
     auto opt_target = f->GetAttr(tvm::attr::kTarget);
     if (opt_target.has_value() &&
-        CheckDataTypeSupport(opt_target.value(), "tvm.support.nvcc.supports_fp8")) {
+        (CheckDataTypeSupport(opt_target.value(), "tvm.support.nvcc.supports_fp8") ||
+         HasNativeFP8Casts(opt_target.value()))) {
       return f;
     }
     return ffi::make_object<FP8StorageLegalizer>()->Legalize(f);

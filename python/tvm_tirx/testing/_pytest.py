@@ -35,7 +35,8 @@ def _visible_cuda_archs():
     except ImportError:
         return ()
 
-    if not torch.cuda.is_available():
+    # ROCm builds of torch expose AMD GPUs through torch.cuda; they have no CUDA arch.
+    if not torch.cuda.is_available() or torch.version.hip:
         return ()
     return tuple(env.cuda_arch(device_id) for device_id in range(torch.cuda.device_count()))
 

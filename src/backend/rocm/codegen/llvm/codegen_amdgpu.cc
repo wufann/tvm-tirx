@@ -60,6 +60,7 @@
 #include "../../../../codegen/llvm/codegen_llvm.h"
 #include "../../../../codegen/llvm/llvm_instance.h"
 #include "../../../../runtime/metadata.h"
+#include "../../../../tirx/transform/dtype_conversion.h"
 #include "../rocm_fallback_module.h"
 
 namespace tvm {
@@ -402,6 +403,129 @@ class CodeGenAMDGPU : public CodeGenLLVM {
       out = builder_->CreateInsertElement(out, v, builder_->getInt32(i));
     }
     return out;
+  }
+
+  static bool IsFloat8(const PrimType& t) {
+    return t.MatchesCode(DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
+                         DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
+                         DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
+                         DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
+  }
+
+  // gfx950's v_cvt_*_fp8 / *_bf8 handle the OCP formats e4m3fn / e5m2.
+  bool HasNativeFloat8(const PrimType& t) const {
+    return llvm_target_->GetCPU().rfind("gfx950", 0) == 0 &&
+           t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn, DLDataTypeCode::kDLFloat8_e5m2);
+  }
+
+  // fp8 casts. On gfx950 fp8 storage is kept (i8 in LLVM, see FP8StorageLegalize): e4m3fn and
+  // e5m2 convert to and from f32 with the hardware instructions (round to nearest even); other
+  // fp8 formats go through the bit-level DTypeConversion. Other types convert via f32.
+  llvm::Value* Dispatch_(const prim::CastObj* op) final {
+    PrimType from(op->value.ty()->dtype);
+    PrimType to(op->ty.as_or_throw<PrimType>()->dtype);
+    if (!IsFloat8(from) && !IsFloat8(to)) return CodeGenLLVM::Dispatch_(op);
+    PrimType f32 = PrimType::Float(32, from.lanes());
+    if (IsFloat8(from) && IsFloat8(to))
+      return MakeValue(prim::cast(prim::cast(op->value, f32), to));
+    if (IsFloat8(from)) {
+      llvm::Value* value = HasNativeFloat8(from)
+                               ? CreateFloat8ToF32(from.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2),
+                                                   MakeValue(op->value))
+                               : MakeValue(tirx::DTypeConversion(op->value, f32));
+      return CreateCast(f32, to, value);
+    }
+    PrimExpr value = from.MatchesElementType(DLDataTypeCode::kDLFloat, 32)
+                         ? op->value
+                         : prim::cast(op->value, f32);
+    if (HasNativeFloat8(to)) {
+      return CreateF32ToFloat8(to.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2), MakeValue(value));
+    }
+    return MakeValue(tirx::DTypeConversion(value, to));
+  }
+
+  // i8 / <n x i8> fp8 codes -> float / <n x float>: v_cvt_f32_fp8 for a scalar,
+  // v_cvt_pk_f32_fp8 (two codes of one 16-bit half of a dword) for vectors.
+  llvm::Value* CreateFloat8ToF32(bool bf8, llvm::Value* value) {
+    llvm::LLVMContext& ctx = *llvm_target_->GetContext();
+    llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+    llvm::Type* f32 = llvm::Type::getFloatTy(ctx);
+    auto* vty = llvm::dyn_cast<llvm::FixedVectorType>(value->getType());
+    if (vty == nullptr) {
+      llvm::Function* cvt = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+          module_.get(),
+          bf8 ? llvm::Intrinsic::amdgcn_cvt_f32_bf8 : llvm::Intrinsic::amdgcn_cvt_f32_fp8, {}));
+      return builder_->CreateCall(cvt, {builder_->CreateZExt(value, i32), builder_->getInt32(0)});
+    }
+    unsigned lanes = vty->getNumElements();
+    unsigned words = (lanes + 3) / 4;
+    llvm::Value* packed =
+        builder_->CreateBitCast(PadLanes(value, words * 4), llvm::FixedVectorType::get(i32, words));
+    llvm::Function* cvt = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+        module_.get(),
+        bf8 ? llvm::Intrinsic::amdgcn_cvt_pk_f32_bf8 : llvm::Intrinsic::amdgcn_cvt_pk_f32_fp8, {}));
+    llvm::Value* out = llvm::PoisonValue::get(llvm::FixedVectorType::get(f32, lanes));
+    for (unsigned w = 0; w < words; ++w) {
+      llvm::Value* word = builder_->CreateExtractElement(packed, builder_->getInt32(w));
+      for (unsigned half = 0; half < 2; ++half) {
+        llvm::Value* pair = builder_->CreateCall(cvt, {word, builder_->getInt1(half != 0)});
+        for (unsigned j = 0; j < 2; ++j) {
+          unsigned lane = w * 4 + half * 2 + j;
+          if (lane >= lanes) continue;
+          out = builder_->CreateInsertElement(
+              out, builder_->CreateExtractElement(pair, builder_->getInt32(j)),
+              builder_->getInt32(lane));
+        }
+      }
+    }
+    return out;
+  }
+
+  // float / <n x float> -> i8 / <n x i8> fp8 codes with v_cvt_pk_fp8_f32, which writes two codes
+  // into one 16-bit half of a dword.
+  llvm::Value* CreateF32ToFloat8(bool bf8, llvm::Value* value) {
+    llvm::LLVMContext& ctx = *llvm_target_->GetContext();
+    llvm::Type* i8 = llvm::Type::getInt8Ty(ctx);
+    llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+    llvm::Function* cvt = llvm::cast<llvm::Function>(llvm::Intrinsic::getOrInsertDeclaration(
+        module_.get(),
+        bf8 ? llvm::Intrinsic::amdgcn_cvt_pk_bf8_f32 : llvm::Intrinsic::amdgcn_cvt_pk_fp8_f32, {}));
+    auto* vty = llvm::dyn_cast<llvm::FixedVectorType>(value->getType());
+    if (vty == nullptr) {
+      llvm::Value* word = builder_->CreateCall(
+          cvt, {value, value, builder_->getInt32(0), builder_->getInt1(false)});
+      return builder_->CreateTrunc(word, i8);
+    }
+    unsigned lanes = vty->getNumElements();
+    unsigned words = (lanes + 3) / 4;
+    llvm::Value* zero = llvm::ConstantFP::get(llvm::Type::getFloatTy(ctx), 0.0);
+    auto lane = [&](unsigned i) {
+      return i < lanes ? builder_->CreateExtractElement(value, builder_->getInt32(i)) : zero;
+    };
+    llvm::Value* packed = llvm::PoisonValue::get(llvm::FixedVectorType::get(i32, words));
+    for (unsigned w = 0; w < words; ++w) {
+      llvm::Value* word = builder_->getInt32(0);
+      for (unsigned half = 0; half < 2; ++half) {
+        word = builder_->CreateCall(cvt, {lane(w * 4 + half * 2), lane(w * 4 + half * 2 + 1), word,
+                                          builder_->getInt1(half != 0)});
+      }
+      packed = builder_->CreateInsertElement(packed, word, builder_->getInt32(w));
+    }
+    llvm::Value* bytes = builder_->CreateBitCast(packed, llvm::FixedVectorType::get(i8, words * 4));
+    if (words * 4 == lanes) return bytes;
+    llvm::SmallVector<int, 16> mask;
+    for (unsigned i = 0; i < lanes; ++i) mask.push_back(static_cast<int>(i));
+    return builder_->CreateShuffleVector(bytes, mask);
+  }
+
+  // Widen a vector to `lanes` elements with zeros.
+  llvm::Value* PadLanes(llvm::Value* value, unsigned lanes) {
+    auto* vty = llvm::cast<llvm::FixedVectorType>(value->getType());
+    unsigned n = vty->getNumElements();
+    if (n == lanes) return value;
+    llvm::SmallVector<int, 16> mask;
+    for (unsigned i = 0; i < lanes; ++i) mask.push_back(static_cast<int>(i < n ? i : n));
+    return builder_->CreateShuffleVector(value, llvm::Constant::getNullValue(vty), mask);
   }
 
   llvm::Value* CreateBufferStore(const CallObj* op) {

@@ -204,8 +204,8 @@ PrimType GetStorageUIntDType(PrimType dtype);
  * \return The converted value in target floating point data type.
  * \note Used when there is no native data type conversion implementation.
  */
-PrimExpr DTypeConversion(PrimExpr src_value, PrimType tgt_dtype,
-                         RoundingMode round_mode = RoundingMode::kHalfToEven);
+TVM_TIRX_DLL PrimExpr DTypeConversion(PrimExpr src_value, PrimType tgt_dtype,
+                                      RoundingMode round_mode = RoundingMode::kHalfToEven);
 
 }  // namespace tirx
 }  // namespace tvm
