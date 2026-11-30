@@ -204,6 +204,19 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .expose();
 }
 
+const Op& amdgcn_cvt_pk_bf16_f32_op() {
+  static const Op op = Op::Get("tirx.amdgcn_cvt_pk_bf16_f32");
+  return op;
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tirx.amdgcn_cvt_pk_bf16_f32")
+      .signature(sig::arg("lo", "f32 for bits 15:0."), sig::arg("hi", "f32 for bits 31:16."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure)
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Int(32))
+      .expose();
+}
+
 const Op& call_spirv_pure_glsl450_op() {
   static const Op op = Op::Get("tirx.call_spirv_pure_glsl450");
   return op;

@@ -168,7 +168,7 @@ def test_global_load_lds_dwordx4():
 
 @pytest.mark.gpu
 @requires_gfx950
-def test_inline_asm_cvt_pk_bf16():
+def test_cvt_pk_bf16():
     @T.function
     def func(A: T.Tensor((128,), "float32"), B: T.Tensor((64,), "int32")):
         with T.launch_thread("blockIdx.x", 1) as bx:
@@ -176,13 +176,59 @@ def test_inline_asm_cvt_pk_bf16():
                 B[lane] = T.amdgcn.cvt_pk_bf16_f32(A[2 * lane], A[2 * lane + 1])
 
     f = tvm_tirx.compile(func, target=TARGET)
-    assert "v_cvt_pk_bf16_f32" in device_asm(f)
+    asm = device_asm(f)
+    assert "v_cvt_pk_bf16_f32" in asm and "ASMSTART" not in asm  # an LLVM fptrunc, not asm
     a_np = np.random.uniform(-100, 100, 128).astype("float32")
     dev = tvm_tirx.rocm(0)
     b = tvm_tirx.runtime.tensor(np.zeros(64, "int32"), dev)
     f(tvm_tirx.runtime.tensor(a_np, dev), b)
     _, bits = bf16_bits(a_np)
     np.testing.assert_array_equal(b.numpy().view(np.int16), bits)
+
+
+@pytest.mark.gpu
+@requires_gfx950
+def test_cvt_pk_bf16_feeds_mfma():
+    """Operands packed from f32 straight into an MFMA: LLVM must see the VALU -> MFMA hazard."""
+    m, k = 16, 32
+
+    @T.function
+    def func(
+        A: T.Tensor((m * k,), "float32"),
+        Bt: T.Tensor((m * k,), "int16"),
+        C: T.Tensor((m * m,), "float32"),
+    ):
+        with T.launch_thread("blockIdx.x", 1):
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                a = T.alloc_tensor(ty_args=[T.Tensor((8,), "float32", scope="local")])
+                p = T.alloc_tensor(ty_args=[T.Tensor((4,), "int32", scope="local")])
+                acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
+                base = (lane % m) * k + (lane // m) * 8
+                a[T.Ramp(0, 1, 8)] = A[T.Ramp(base, 1, 8)] * T.Broadcast(T.float32(2), 8)
+                for i in range(4):
+                    p[i] = T.amdgcn.cvt_pk_bf16_f32(a[2 * i], a[2 * i + 1])
+                acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma(
+                    "16x16x32",
+                    "bf16",
+                    T.reinterpret(p[T.Ramp(0, 1, 4)], ty="int16x8"),
+                    Bt[T.Ramp(base, 1, 8)],
+                    T.Broadcast(T.float32(0), 4),
+                )
+                for i in range(4):
+                    C[((lane // m) * 4 + i) * m + lane % m] = acc[i]
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    assert "ASMSTART" not in device_asm(f)
+    a, _ = bf16_bits(np.random.uniform(-0.5, 0.5, (m, k)))
+    b, b_bits = bf16_bits(np.random.uniform(-1, 1, (m, k)))
+    dev = tvm_tirx.rocm(0)
+    c = tvm_tirx.runtime.tensor(np.zeros(m * m, "float32"), dev)
+    f(
+        tvm_tirx.runtime.tensor(a.reshape(-1), dev),
+        tvm_tirx.runtime.tensor(b_bits.reshape(-1), dev),
+        c,
+    )
+    np.testing.assert_allclose(c.numpy().reshape(m, m), (2 * a) @ b.T, rtol=1e-4, atol=1e-4)
 
 
 def test_inline_asm_bad_constraint():

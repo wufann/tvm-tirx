@@ -532,10 +532,13 @@ def readfirstlane(value, *, loc: Location = UNKNOWN_LOC):
 
 
 def cvt_pk_bf16_f32(lo, hi, *, loc: Location = UNKNOWN_LOC):
-    """``v_cvt_pk_bf16_f32``: round two f32 to bf16 (RNE) and pack them, ``lo`` in bits 15:0."""
-    return asm(
-        "v_cvt_pk_bf16_f32 $0, $1, $2", "=v,v,v", lo, hi, ty="int32", side_effects=False, loc=loc
-    )
+    """``v_cvt_pk_bf16_f32``: round two f32 to bf16 (RNE) and pack them, ``lo`` in bits 15:0.
+
+    An LLVM ``fptrunc`` rather than inline asm, so LLVM schedules it and inserts the waits an
+    MFMA reading the result needs."""
+    from tvm_tirx.tirx.op import call_intrin  # pylint: disable=import-outside-toplevel
+
+    return call_intrin("tirx.amdgcn_cvt_pk_bf16_f32", lo, hi, ty="int32", loc=loc)
 
 
 def asm(text, constraints, *args, ty="void", side_effects=True, loc: Location = UNKNOWN_LOC):

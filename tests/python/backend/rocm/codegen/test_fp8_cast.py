@@ -142,6 +142,37 @@ def test_fp8_dialect_load_cast(dtype):
 
 @pytest.mark.gpu
 @requires_gfx950
+@pytest.mark.parametrize("dtype", list(FORMATS))
+def test_fp8_cast_feeds_bit_consumers(dtype):
+    """A cast to fp8 whose bytes go to a reinterpret or an explicit store (e.g. packing an
+    MFMA operand) keeps its fp8 bytes instead of the legalizer's f32 compute value."""
+
+    @T.function
+    def func(
+        A: T.Tensor((256,), "float32"), B: T.Tensor((64,), "int32"), C: T.Tensor((256,), dtype)
+    ):
+        with T.launch_thread("blockIdx.x", 1):
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                v = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
+                v[T.Ramp(0, 1, 4)] = T.amdgcn.load(T.address_of(A[lane * 4]), "float32x4")
+                codes = T.Cast(f"{dtype}x4", v[T.Ramp(0, 1, 4)])
+                T.amdgcn.store(T.address_of(B[lane]), T.reinterpret(codes, ty="int32"))
+                T.amdgcn.store(T.address_of(C[lane * 4]), codes)
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    fp8 = getattr(ml_dtypes, dtype)
+    x = np.random.default_rng(2).standard_normal(256).astype(np.float32)
+    dev = tvm_tirx.rocm(0)
+    b = tvm_tirx.runtime.tensor(np.zeros(64, np.int32), dev)
+    c = tvm_tirx.runtime.tensor(np.zeros(256, np.uint8).view(fp8), dev)
+    f(tvm_tirx.runtime.tensor(x, dev), b, c)
+    expected = x.astype(fp8).view(np.uint8)
+    np.testing.assert_array_equal(b.numpy().view(np.uint8), expected)
+    np.testing.assert_array_equal(c.numpy().view(np.uint8), expected)
+
+
+@pytest.mark.gpu
+@requires_gfx950
 def test_fp8_arithmetic_is_promoted():
     """fp8 arithmetic still goes through f32 (FP8ComputeLegalize) with native casts."""
     dtype = "float8_e4m3fn"

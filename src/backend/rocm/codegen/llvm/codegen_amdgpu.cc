@@ -298,6 +298,9 @@ class CodeGenAMDGPU : public CodeGenLLVM {
     if (op->op.same_as(tirx::amdgcn_permlane_swap_op())) {
       return CreatePermlaneSwap(op);
     }
+    if (op->op.same_as(tirx::amdgcn_cvt_pk_bf16_f32_op())) {
+      return CreateCvtPkBf16(op);
+    }
     return CodeGenLLVM::CreateIntrinsic(op);
   }
 
@@ -403,6 +406,20 @@ class CodeGenAMDGPU : public CodeGenLLVM {
       out = builder_->CreateInsertElement(out, v, builder_->getInt32(i));
     }
     return out;
+  }
+
+  // Two f32 -> <2 x bfloat> (fptrunc rounds to nearest even) -> i32.
+  llvm::Value* CreateCvtPkBf16(const CallObj* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
+    llvm::LLVMContext& ctx = *llvm_target_->GetContext();
+    llvm::Type* f32 = llvm::Type::getFloatTy(ctx);
+    llvm::Value* pair = llvm::PoisonValue::get(llvm::FixedVectorType::get(f32, 2));
+    for (unsigned i = 0; i < 2; ++i) {
+      pair = builder_->CreateInsertElement(pair, MakeValue(op->args[i]), builder_->getInt32(i));
+    }
+    llvm::Value* bf16 =
+        builder_->CreateFPTrunc(pair, llvm::FixedVectorType::get(llvm::Type::getBFloatTy(ctx), 2));
+    return builder_->CreateBitCast(bf16, llvm::Type::getInt32Ty(ctx));
   }
 
   static bool IsFloat8(const PrimType& t) {

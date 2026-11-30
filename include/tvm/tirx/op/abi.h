@@ -140,6 +140,12 @@ TVM_TIRX_DLL const Op& amdgcn_buffer_store_op();
 TVM_TIRX_DLL const Op& amdgcn_permlane_swap_op();
 
 /*!
+ * \brief Round two f32 to bf16 (RNE) and pack them into an int32, args[0] in bits 15:0.
+ *   Lowered to LLVM fptrunc (v_cvt_pk_bf16_f32 on gfx950), so LLVM tracks its hazards.
+ */
+TVM_TIRX_DLL const Op& amdgcn_cvt_pk_bf16_f32_op();
+
+/*!
  * \brief Invoke a pure GLSL450 SPIR-V intrinsic.
  *
  * Arguments, in order:

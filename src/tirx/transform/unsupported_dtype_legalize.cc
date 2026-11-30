@@ -301,9 +301,25 @@ class ComputeLegalizer : public StmtExprMutator {
     if (!op->ty.as<PrimTypeObj>()) {
       return StmtExprMutator::Mutate_(op, inplace_mode);
     }
-    // presertve reinterpret<bf16>() behavior.
-    if (op->op.same_as(tirx::reinterpret_op())) {
-      return StmtExprMutator::Mutate_(op, inplace_mode);
+    // Bit-level consumers (reinterpret, explicit stores) read the operand's stored bits: an
+    // operand promoted to the compute type converts back to its own type first. A result
+    // type of bf16 / fp8 (reinterpret<bf16>()) is kept as is.
+    if (op->op.same_as(tirx::reinterpret_op()) || op->op.same_as(tirx::amdgcn_store_op()) ||
+        op->op.same_as(tirx::amdgcn_buffer_store_op())) {
+      bool changed = false;
+      auto args = op->args.Map([&](const Expr& before) -> Expr {
+        auto prim = before.as<PrimExpr>();
+        if (!prim.has_value()) return before;
+        PrimExpr value = Mutate(before).ValueOrUnchanged(before).as_or_throw<PrimExpr>();
+        PrimType original = prim.value().ty();
+        if (MatchType(original) && value.ty() != original) {
+          value = CastTargetToDType(value, original);
+        }
+        changed = changed || !value.same_as(before);
+        return value;
+      });
+      if (!changed) return ffi::GetRef<Call>(op);
+      return Call(op->ty, op->op, args, op->attrs, op->ty_args, op->loc);
     }
     // Explicit loads return the stored bits; their uses convert them (PromoteToTarget).
     if (op->op.same_as(tirx::amdgcn_load_op()) || op->op.same_as(tirx::amdgcn_buffer_load_op())) {
