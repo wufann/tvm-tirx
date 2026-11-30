@@ -62,12 +62,80 @@ def test_lds_ring_accounting():
         ring.outstanding_after(2)
 
 
+def _trace(body):
+    """Run ``body`` inside a minimal TVMScript function so the ring can emit its waits."""
+    from tvm_tirx.script import ir_builder as IB
+    from tvm_tirx.tirx.script import ir_builder as I
+
+    with IB.IRBuilder() as ib:
+        with I.function_():
+            I.func_name_("probe")
+            body()
+    return ib.get().script()
+
+
 def test_lds_ring_rejects_overwriting_a_slot_in_use():
     ring = LdsRing(["s0", "s1"])
-    ring.issued(0, 1)
-    ring.issued(1, 1)  # slot 1 was never used: fine before any acquire
-    with pytest.raises(ValueError, match="overwrite stage 0"):
-        ring.issued(2, 1)  # slot 0 still holds stage 0, not acquired past yet
+
+    def body():
+        ring.issued(0, 1)
+        ring.issued(1, 1)  # slot 1 was never used
+        ring.acquire(0)  # read of stage 0 in this epoch
+        with pytest.raises(ValueError, match="overwrites stage 0"):
+            ring.issued(2, 1)
+        ring.sync()  # a barrier after the read
+        ring.issued(2, 1)
+
+    _trace(body)
+
+
+def test_lds_ring_rejects_reading_before_a_covering_sync():
+    ring = LdsRing(["s0", "s1"])
+
+    def body():
+        ring.issued(0, 1)
+        with pytest.raises(ValueError, match="before a sync"):
+            ring.read(0)
+        ring.sync(0)
+        assert ring.read(0) == "s0"
+        ring.issued(1, 1)
+        with pytest.raises(ValueError, match="before a sync"):
+            ring.read(1)  # issued after the last covering sync
+
+    _trace(body)
+
+
+def test_lds_ring_regions_half_slot_refill():
+    """Two regions per slot, refilled at two barriers per stage (1.5 stages of lookahead)."""
+    slots = [{"a": f"s{i}a", "b": f"s{i}b"} for i in range(2)]
+    ring = LdsRing(slots, regions=("a", "b"))
+    vmcnts = []
+
+    def body():
+        for st in range(2):
+            for r in "ab":
+                ring.issued(st, 2, r)
+        ring.sync((0, "a"))
+        vmcnts.append(ring.outstanding_after(0, "a"))
+        assert ring.read(0, "a") == "s0a"
+        for k in range(4):
+            vmcnts.append(ring.outstanding_after(k, "b"))
+            ring.sync((k, "b"))  # Y_k: (k, a) read before this barrier
+            ring.issued(k + 2, 2, "a")
+            ring.read(k, "b")
+            vmcnts.append(ring.outstanding_after(k + 1, "a"))
+            ring.sync((k + 1, "a"))  # X_k: (k, b) read before this barrier
+            ring.issued(k + 2, 2, "b")
+            ring.read(k + 1, "a")
+        with pytest.raises(ValueError, match="stage 4 region 'a'"):
+            ring.issued(6, 2, "a")  # (4, a) was read after the last barrier
+
+    text = _trace(body)
+    # loads in flight behind each awaited region: stage 0 a has 0-b, 1-a, 1-b behind it, ...
+    assert vmcnts[:5] == [6, 4, 4, 4, 4], vmcnts
+    assert text.count("s.barrier") == 9, text
+    with pytest.raises(ValueError, match="name one"):
+        ring.issued(9, 1)
 
 
 def test_spread_alternate():
