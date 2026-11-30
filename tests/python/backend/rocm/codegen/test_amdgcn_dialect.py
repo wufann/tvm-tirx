@@ -102,6 +102,50 @@ def test_mfma_bf16(shape):
 
 @pytest.mark.gpu
 @requires_gfx950
+@pytest.mark.parametrize("shape", ["16x16x32", "32x32x16"])
+def test_mfma_f16(shape):
+    """f16 MFMA: native float16x8 operands, same lane layout as bf16."""
+    m = int(shape.split("x")[0])
+    k = int(shape.split("x")[2])
+    nacc = m * m // 64
+    kseg = 64 // m
+
+    @T.function
+    def func(
+        A: T.Tensor((m * k,), "float16"),
+        Bt: T.Tensor((m * k,), "float16"),
+        C: T.Tensor((m * m,), "float32"),
+    ):
+        with T.launch_thread("blockIdx.x", 1) as bx:
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                acc = T.alloc_tensor(ty_args=[T.Tensor((nacc,), "float32", scope="local")])
+                acc[T.Ramp(0, 1, nacc)] = T.amdgcn.mfma(
+                    shape,
+                    "f16",
+                    A[T.Ramp((lane % m) * k + (lane // m) * 8, 1, 8)],
+                    Bt[T.Ramp((lane % m) * k + (lane // m) * 8, 1, 8)],
+                    T.Broadcast(T.float32(0), nacc),
+                )
+                for i in range(nacc):
+                    C[((i // 4) * 4 * kseg + (lane // m) * 4 + i % 4) * m + lane % m] = acc[i]
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    assert f"v_mfma_f32_{shape}_f16" in device_asm(f)
+    a = np.random.uniform(-1, 1, (m, k)).astype("float16")
+    b = np.random.uniform(-1, 1, (m, k)).astype("float16")
+    dev = tvm_tirx.rocm(0)
+    c = tvm_tirx.runtime.tensor(np.zeros(m * m, "float32"), dev)
+    f(
+        tvm_tirx.runtime.tensor(a.reshape(-1), dev),
+        tvm_tirx.runtime.tensor(b.reshape(-1), dev),
+        c,
+    )
+    ref = a.astype("float32") @ b.astype("float32").T
+    np.testing.assert_allclose(c.numpy().reshape(m, m), ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.gpu
+@requires_gfx950
 def test_global_load_lds_dwordx4():
     @T.function
     def func(A: T.Tensor((512,), "int16"), B: T.Tensor((512,), "int16")):

@@ -72,6 +72,7 @@ MFMA = {
         "float16x8",
         "float32x4",
         "as 16x16x32 bf16",
+        verified=True,
     ),
     ("32x32x16", "f16"): MfmaEntry(
         "llvm.amdgcn.mfma.f32.32x32x16.f16",
@@ -79,6 +80,7 @@ MFMA = {
         "float16x8",
         "float32x16",
         "as 32x32x16 bf16",
+        verified=True,
     ),
     ("16x16x32", "fp8"): MfmaEntry(
         "llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
