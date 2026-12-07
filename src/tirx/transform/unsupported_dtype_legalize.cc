@@ -306,19 +306,22 @@ class ComputeLegalizer : public StmtExprMutator {
     // type of bf16 / fp8 (reinterpret<bf16>()) is kept as is.
     if (op->op.same_as(tirx::reinterpret_op()) || op->op.same_as(tirx::amdgcn_store_op()) ||
         op->op.same_as(tirx::amdgcn_buffer_store_op())) {
-      bool changed = false;
-      auto args = op->args.Map([&](const Expr& before) -> Expr {
-        auto prim = before.as<PrimExpr>();
-        if (!prim.has_value()) return before;
-        PrimExpr value = Mutate(before).ValueOrUnchanged(before).as_or_throw<PrimExpr>();
-        PrimType original = prim.value().ty();
-        if (MatchType(original) && value.ty() != original) {
-          value = CastTargetToDType(value, original);
+      Call call = StmtExprMutator::Mutate_(op, inplace_mode)
+                      .ValueOrUnchanged(ffi::GetRef<Expr>(op))
+                      .as_or_throw<Call>();
+      bool changed = !call.same_as(ffi::GetRef<Call>(op));
+      ffi::Array<Expr> args;
+      for (size_t i = 0; i < call->args.size(); ++i) {
+        Expr arg = call->args[i];
+        auto original = op->args[i].as<PrimExpr>();
+        if (original.has_value() && MatchType(original.value().ty()) &&
+            arg.as_or_throw<PrimExpr>().ty() != original.value().ty()) {
+          arg = CastTargetToDType(arg.as_or_throw<PrimExpr>(), original.value().ty());
+          changed = true;
         }
-        changed = changed || !value.same_as(before);
-        return value;
-      });
-      if (!changed) return ffi::GetRef<Call>(op);
+        args.push_back(arg);
+      }
+      if (!changed) return ffi::Unchanged();
       return Call(op->ty, op->op, args, op->attrs, op->ty_args, op->loc);
     }
     // Explicit loads return the stored bits; their uses convert them (PromoteToTarget).

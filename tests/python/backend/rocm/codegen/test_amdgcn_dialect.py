@@ -436,6 +436,44 @@ def test_mfma_scale_16x16x128_fp4(inplace):
     )
 
 
+@pytest.mark.parametrize("guard", [0, 2, 6])
+def test_mfma_scale_acc_guard(guard):
+    """``guard`` wait states precede the MFMA inside the asm: LLVM does not pad VALU results
+    (a scale shifted in registers here) before an inline-asm MFMA."""
+
+    @T.function
+    def func(A: T.Tensor((256,), "int32"), C: T.Tensor((256,), "float32")):
+        with T.launch_thread("blockIdx.x", 1):
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
+                for i in range(4):
+                    acc[i] = T.float32(0)
+                acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma_scale_acc(
+                    "16x16x128",
+                    A[T.Ramp(lane * 4, 1, 4)],
+                    A[T.Ramp(lane * 4, 1, 4)],
+                    acc[T.Ramp(0, 1, 4)],
+                    T.shift_left(A[lane], 8),
+                    T.shift_left(A[lane], 8),
+                    wait=True,
+                    guard=guard,
+                )
+                C[T.Ramp(lane * 4, 1, 4)] = acc[T.Ramp(0, 1, 4)]
+
+    asm = device_asm(tvm_tirx.compile(func, target=TARGET))
+    lines = [line.strip() for line in asm.splitlines() if line.strip()]
+    at = next(i for i, line in enumerate(lines) if line.startswith("v_mfma_scale"))
+    if guard:
+        assert lines[at - 1] == f"s_nop {guard - 1}"
+    else:
+        assert not lines[at - 1].startswith("s_nop")
+
+
+def test_mfma_scale_acc_guard_range():
+    with pytest.raises(ValueError, match="guard"):
+        T.amdgcn.mfma_scale_acc("16x16x128", None, None, None, None, None, guard=9)
+
+
 @pytest.mark.gpu
 @requires_gfx950
 def test_explicit_memory_instructions():

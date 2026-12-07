@@ -158,6 +158,7 @@ def mfma_scale_acc(
     opsel_a=0,
     opsel_b=0,
     wait=False,
+    guard=2,
     *,
     loc: Location = UNKNOWN_LOC,
 ):
@@ -166,9 +167,20 @@ def mfma_scale_acc(
     many accumulators needs a second register set and spills / copies them (I-027); aiter's
     hand-written kernels accumulate in place like this. Operand layouts as ``mfma_scale``.
 
-    LLVM's hazard recognizer does not see inside the asm: the result must not be read outside
-    an MFMA (e.g. ``v_accvgpr_read``) until the MFMA has written it back. ``wait=True`` appends
-    the wait inside the same asm block (a separate ``s_nop`` asm statement may be reordered)."""
+    LLVM's hazard recognizer does not see inside the asm, in either direction:
+
+    - Before: an operand written by a VALU (a scale computed in registers, or LLVM's own
+      ``v_accvgpr_mov`` copy of the accumulator) needs 2 wait states before an MFMA reads it.
+      ``guard`` wait states (``s_nop guard-1``) precede the MFMA inside the asm; 2 covers
+      VALU producers. A different MFMA opcode writing the accumulator right before needs up
+      to 6 (a 4-pass XDL op); ``guard=0`` drops the padding when the schedule provides it.
+    - After: the result must not be read outside an MFMA (e.g. ``v_accvgpr_read``) until the
+      MFMA has written it back. ``wait=True`` appends the wait inside the same asm block (a
+      separate ``s_nop`` asm statement may be reordered).
+
+    ``tools/rocm/analysis/isacheck.py`` (TIRx-harness) reports both kinds in the final ISA."""
+    if not 0 <= guard <= 8:
+        raise ValueError(f"guard must be 0..8 wait states, got {guard}")
     try:
         _, c_ty = MFMA_SCALE[shape]
     except KeyError:
@@ -178,6 +190,8 @@ def mfma_scale_acc(
         f"op_sel:[{opsel_a & 1},{opsel_b & 1},0] op_sel_hi:[{opsel_a >> 1},{opsel_b >> 1},0] "
         f"cbsz:{MX_FORMAT[fmt_a]} blgp:{MX_FORMAT[fmt_b]}"
     )
+    if guard:
+        text = f"s_nop {guard - 1}\n\t" + text
     if wait:
         text += "\n\ts_nop 7\n\ts_nop 7\n\ts_nop 7\n\ts_nop 7"
     return asm(

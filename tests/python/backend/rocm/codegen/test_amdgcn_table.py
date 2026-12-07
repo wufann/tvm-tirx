@@ -85,12 +85,14 @@ def test_coverage_table_renders():
 
 
 def _matrix():
+    # The bf16 MFMA keeps its own accumulator: a different MFMA opcode accumulating into the
+    # same registers right after it needs extra wait states that this LLVM does not insert.
     @T.function
-    def func(A: T.Tensor((256,), "int32"), C: T.Tensor((256,), "float32")):
+    def func(A: T.Tensor((256,), "int32"), C: T.Tensor((512,), "float32")):
         with T.launch_thread("blockIdx.x", 1):
             with T.launch_thread("threadIdx.x", 64) as lane:
-                acc = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="local")])
-                acc[T.Ramp(0, 1, 4)] = T.amdgcn.mfma(
+                acc = T.alloc_tensor(ty_args=[T.Tensor((8,), "float32", scope="local")])
+                acc[T.Ramp(4, 1, 4)] = T.amdgcn.mfma(
                     "16x16x32",
                     "bf16",
                     T.reinterpret(A[T.Ramp(lane * 4, 1, 4)], ty="int16x8"),
@@ -101,7 +103,7 @@ def _matrix():
                     "16x16x128",
                     A[T.Ramp(lane * 4, 1, 4)],
                     A[T.Ramp(lane * 4, 1, 4)],
-                    acc[T.Ramp(0, 1, 4)],
+                    T.Broadcast(T.float32(0), 4),
                     A[lane],
                     A[lane],
                 )
@@ -115,6 +117,7 @@ def _matrix():
                     wait=True,
                 )
                 C[T.Ramp(lane * 4, 1, 4)] = acc[T.Ramp(0, 1, 4)]
+                C[T.Ramp(256 + lane * 4, 1, 4)] = acc[T.Ramp(4, 1, 4)]
 
     return func
 

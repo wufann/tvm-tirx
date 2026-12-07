@@ -253,6 +253,36 @@ def test_scoped_access_cache_bits():
     assert cpol("buffer_store_dwordx4") == ["nt"]
 
 
+@pytest.mark.gpu
+@requires_gfx950
+def test_explicit_stores_to_dynamic_shape_tensors():
+    """buffer_store / store into parameters with a symbolic shape: the device kernel re-declares
+    those tensors, and the BF16 compute legalizer must keep the stores on the re-declared
+    tensor (it used to leave the host's tensor variable there: "cannot find variable")."""
+    n = T.dynamic("n", dtype="int32")
+
+    @T.function
+    def func(A: T.Tensor((n,), "float32"), B: T.Tensor((n,), "float32")):
+        with T.launch_thread("blockIdx.x", 1):
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                v = T.alloc_tensor(ty_args=[T.Tensor((2,), "float32", scope="local")])
+                v[0] = T.float32(1) * lane
+                v[1] = T.float32(2) * lane
+                T.amdgcn.buffer_store(
+                    T.address_of(A[0]), n * 4, v[T.Ramp(0, 1, 2)], lane * 8, aux=CPOL.SYSTEM
+                )
+                T.amdgcn.store(T.address_of(B[lane * 2]), v[T.Ramp(0, 1, 2)])
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    dev = tvm_tirx.rocm(0)
+    a = tvm_tirx.runtime.tensor(np.zeros(128, np.float32), dev)
+    b = tvm_tirx.runtime.tensor(np.zeros(128, np.float32), dev)
+    f(a, b)
+    expected = np.stack([np.arange(64), 2 * np.arange(64)], axis=1).reshape(-1)
+    np.testing.assert_array_equal(a.numpy(), expected)
+    np.testing.assert_array_equal(b.numpy(), expected)
+
+
 def test_scoped_access_rejects_16_bytes():
     @T.function
     def func(A: T.Tensor((256,), "int32"), B: T.Tensor((256,), "int32")):
