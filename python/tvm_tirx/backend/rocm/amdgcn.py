@@ -28,80 +28,12 @@ Use from TVMScript as ``T.amdgcn.<name>(...)``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from tvm_tirx.ir import const as _const
 from tvm_tirx.ir.location import UNKNOWN_LOC, Location
 from tvm_tirx.tirx.op import call_llvm_inline_asm, call_llvm_intrin, call_llvm_pure_intrin
 
-
-@dataclass(frozen=True)
-class MfmaEntry:
-    """One MFMA variant: operand/accumulator TIR types and per-lane layout notes."""
-
-    intrinsic: str
-    a_ty: str
-    b_ty: str
-    c_ty: str
-    layout: str
-    verified: bool = False
-
-
-# (shape, dtype) -> entry. Layouts are per lane l of a wave64 (A row-major MxK, B given
-# as Bt = NxK, D = MxN); "verified" entries are checked against torch in the tests.
-MFMA = {
-    ("16x16x32", "bf16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.16x16x32.bf16",
-        "int16x8",
-        "int16x8",
-        "float32x4",
-        "A: row l%16, k (l//16)*8..+8; Bt: col l%16, same k; D: col l%16, rows (l//16)*4..+4",
-        verified=True,
-    ),
-    ("32x32x16", "bf16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.32x32x16.bf16",
-        "int16x8",
-        "int16x8",
-        "float32x16",
-        "A: row l%32, k (l//32)*8..+8; Bt: col l%32, same k; "
-        "D[i]: col l%32, row (i//4)*8 + (l//32)*4 + i%4",
-        verified=True,
-    ),
-    ("16x16x32", "f16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.16x16x32.f16",
-        "float16x8",
-        "float16x8",
-        "float32x4",
-        "as 16x16x32 bf16",
-        verified=True,
-    ),
-    ("32x32x16", "f16"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.32x32x16.f16",
-        "float16x8",
-        "float16x8",
-        "float32x16",
-        "as 32x32x16 bf16",
-        verified=True,
-    ),
-    ("16x16x32", "fp8"): MfmaEntry(
-        "llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
-        "int64",
-        "int64",
-        "float32x4",
-        "A: row l%16, k (l//16)*8..+8 (8 x fp8 in an i64)",
-    ),
-}
-
-
-# Block-scaled MFMA (gfx950, OCP MX formats): operands as integer vectors (int32x4 holds 32
-# fp4 / 16 fp8 values per lane... the intrinsic is overloaded on the operand width), one E8M0
-# scale byte per lane per operand (selected from a 32-bit VGPR with opsel).
-MFMA_SCALE = {
-    "16x16x128": ("llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4", "float32x4"),
-    "32x32x64": ("llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4", "float32x16"),
-}
-# cbsz / blgp operand format codes
-MX_FORMAT = {"fp8": 0, "bf8": 1, "fp6": 2, "bf6": 3, "fp4": 4}
+# Instruction and MFMA tables (tvm-free, shared with the coverage generator and tests).
+from .table import MFMA, MFMA_SCALE, MX_FORMAT, MfmaEntry  # noqa: F401
 
 # Memory-model scopes and orderings of atomics, fences and scoped loads / stores (LLVM syncscope
 # "wavefront" / "workgroup" / "agent" / system; "relaxed" is LLVM monotonic).
@@ -167,7 +99,8 @@ def waitcnt_imm(vmcnt=None, expcnt=None, lgkmcnt=None):
 
 
 def mfma(shape, dtype, a, b, c, cbsz=0, abid=0, blgp=0, *, loc: Location = UNKNOWN_LOC):
-    """``v_mfma_f32_<shape>_<dtype>``: returns ``c + a @ b`` for one wave (see ``MFMA``)."""
+    """``v_mfma_<d>_<shape>_<dtype>``: returns ``c + a @ b`` for one wave. ``MFMA`` lists the
+    (shape, dtype) pairs with their operand types; layouts are in :class:`MfmaEntry`."""
     try:
         e = MFMA[(shape, dtype)]
     except KeyError:

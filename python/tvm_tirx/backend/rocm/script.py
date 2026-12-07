@@ -19,56 +19,31 @@
 from __future__ import annotations
 
 from tvm_tirx.backend.rocm import amdgcn as _amdgcn
+from tvm_tirx.backend.rocm import table as _table
 from tvm_tirx.script.ir_builder.base import auto_emit_void_call as _auto_emit_void_call
 
 
 class AmdgcnNamespace:
-    """The AMDGCN instruction dialect; void instructions are emitted as statements."""
+    """The AMDGCN instruction dialect; void instructions are emitted as statements.
 
-    MFMA = _amdgcn.MFMA
-    SG = _amdgcn.SG
-    DPP = _amdgcn.DPP
-    CPOL = _amdgcn.CPOL
-    swizzle_bitmask = staticmethod(_amdgcn.swizzle_bitmask)
-    waitcnt_imm = staticmethod(_amdgcn.waitcnt_imm)
+    Built from :mod:`tvm_tirx.backend.rocm.table`: every ``INSTRUCTIONS`` entry and every
+    ``CONSTANTS`` name of :mod:`tvm_tirx.backend.rocm.amdgcn`."""
 
-    mfma = staticmethod(_auto_emit_void_call(_amdgcn.mfma))
-    mfma_scale = staticmethod(_auto_emit_void_call(_amdgcn.mfma_scale))
-    mfma_scale_acc = staticmethod(_auto_emit_void_call(_amdgcn.mfma_scale_acc))
-    global_load_lds = staticmethod(_auto_emit_void_call(_amdgcn.global_load_lds))
-    buffer_load_lds = staticmethod(_auto_emit_void_call(_amdgcn.buffer_load_lds))
-    load = staticmethod(_auto_emit_void_call(_amdgcn.load))
-    store = staticmethod(_auto_emit_void_call(_amdgcn.store))
-    buffer_load = staticmethod(_auto_emit_void_call(_amdgcn.buffer_load))
-    buffer_store = staticmethod(_auto_emit_void_call(_amdgcn.buffer_store))
-    ds_read_tr16_b64 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr16_b64))
-    ds_read_tr8_b64 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr8_b64))
-    ds_read_tr4_b64 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr4_b64))
-    ds_read_tr6_b96 = staticmethod(_auto_emit_void_call(_amdgcn.ds_read_tr6_b96))
-    atomic = staticmethod(_auto_emit_void_call(_amdgcn.atomic))
-    atomic_cas = staticmethod(_auto_emit_void_call(_amdgcn.atomic_cas))
-    fence = staticmethod(_auto_emit_void_call(_amdgcn.fence))
-    s_waitcnt = staticmethod(_auto_emit_void_call(_amdgcn.s_waitcnt))
-    s_barrier = staticmethod(_auto_emit_void_call(_amdgcn.s_barrier))
-    s_setprio = staticmethod(_auto_emit_void_call(_amdgcn.s_setprio))
-    s_sleep = staticmethod(_auto_emit_void_call(_amdgcn.s_sleep))
-    sched_barrier = staticmethod(_auto_emit_void_call(_amdgcn.sched_barrier))
-    sched_group_barrier = staticmethod(_auto_emit_void_call(_amdgcn.sched_group_barrier))
-    readfirstlane = staticmethod(_auto_emit_void_call(_amdgcn.readfirstlane))
-    readlane = staticmethod(_auto_emit_void_call(_amdgcn.readlane))
-    writelane = staticmethod(_auto_emit_void_call(_amdgcn.writelane))
-    update_dpp = staticmethod(_auto_emit_void_call(_amdgcn.update_dpp))
-    ds_bpermute = staticmethod(_auto_emit_void_call(_amdgcn.ds_bpermute))
-    ds_permute = staticmethod(_auto_emit_void_call(_amdgcn.ds_permute))
-    ds_swizzle = staticmethod(_auto_emit_void_call(_amdgcn.ds_swizzle))
-    permlane16_swap = staticmethod(_auto_emit_void_call(_amdgcn.permlane16_swap))
-    permlane32_swap = staticmethod(_auto_emit_void_call(_amdgcn.permlane32_swap))
-    exp2 = staticmethod(_auto_emit_void_call(_amdgcn.exp2))
-    log2 = staticmethod(_auto_emit_void_call(_amdgcn.log2))
-    rcp = staticmethod(_auto_emit_void_call(_amdgcn.rcp))
-    rsq = staticmethod(_auto_emit_void_call(_amdgcn.rsq))
-    cvt_pk_bf16_f32 = staticmethod(_auto_emit_void_call(_amdgcn.cvt_pk_bf16_f32))
-    asm = staticmethod(_auto_emit_void_call(_amdgcn.asm))
+
+for _name in _table.CONSTANTS:
+    _value = getattr(_amdgcn, _name)
+    setattr(
+        AmdgcnNamespace,
+        _name,
+        staticmethod(_value) if callable(_value) and not isinstance(_value, type) else _value,
+    )
+for _entry in _table.INSTRUCTIONS:
+    setattr(
+        AmdgcnNamespace,
+        _entry.name,
+        staticmethod(_auto_emit_void_call(getattr(_amdgcn, _entry.name))),
+    )
+del _name, _value, _entry
 
 
 __all__ = ["AmdgcnNamespace"]
