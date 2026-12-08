@@ -51,7 +51,8 @@ def test_tensor_store_predicate_not_supported():
         pytest.param("cuda", marks=pytest.mark.gpu),
         pytest.param("opencl", marks=pytest.mark.gpu),
         pytest.param("metal", marks=pytest.mark.gpu),
-        pytest.param("rocm", marks=pytest.mark.gpu),
+        # rocm goes through LLVM, which lowers predicated accesses (llvm.masked.store):
+        # tests/python/backend/rocm/codegen/test_basic.py::test_rocm_masked_load_store
         pytest.param({"kind": "vulkan", "from_device": 0}, marks=pytest.mark.gpu),
     ],
 )
@@ -104,7 +105,7 @@ def test_buffer_load_predicate_not_supported():
         pytest.param("cuda", marks=pytest.mark.gpu),
         pytest.param("opencl", marks=pytest.mark.gpu),
         pytest.param("metal", marks=pytest.mark.gpu),
-        pytest.param("rocm", marks=pytest.mark.gpu),
+        # rocm: supported through LLVM (llvm.masked.load), see test_rocm_masked_load_store
         pytest.param({"kind": "vulkan", "from_device": 0}, marks=pytest.mark.gpu),
     ],
 )

@@ -193,6 +193,48 @@ def test_rocm_warp_shuffle_xor_wave64():
     tvm_tirx.testing.run_with_gpu_lock(run_and_check)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_rocm(), reason="need rocm")
+def test_rocm_masked_load_store():
+    """Predicated vector accesses lower to llvm.masked.load / store: a masked-off lane of a
+    store leaves memory untouched; a masked-off lane of a load is undefined (LLVM's passthru
+    is poison), so only the enabled lanes are checked."""
+    mask = [True, False, True, True]
+
+    @T.function
+    def func(A: T.Tensor((16,), "float32"), B: T.Tensor((16,), "float32")):
+        with T.launch_thread("threadIdx.x", 4) as t:
+            T.evaluate(
+                T.call_intrin(
+                    "tirx.masked_store",
+                    B,
+                    T.call_intrin(
+                        "tirx.masked_load",
+                        A,
+                        T.Ramp(t * 4, 1, 4),
+                        T.Ramp(0, 1, 4) != T.Broadcast(1, 4),
+                        ty="float32x4",
+                    ),
+                    T.Ramp(t * 4, 1, 4),
+                    T.Ramp(0, 1, 4) != T.Broadcast(1, 4),  # lane 1 masked off
+                    ty="void",
+                )
+            )
+
+    f = tvm_tirx.compile(func, target="rocm")
+
+    def run_and_check():
+        dev = tvm_tirx.rocm(0)
+        a_np = np.arange(16, dtype="float32") + 1
+        a = tvm_tirx.runtime.tensor(a_np, dev)
+        b = tvm_tirx.runtime.tensor(np.full(16, -7, dtype="float32"), dev)
+        f(a, b)
+        expect = np.where(np.tile(mask, 4), a_np, -7)
+        np.testing.assert_array_equal(b.numpy(), expect)
+
+    tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+
+
 def test_rocm_gfx950_target_tag():
     target = tvm_tirx.target.Target("amd/instinct-mi355x")
     assert str(target.attrs["mcpu"]) == "gfx950"
