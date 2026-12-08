@@ -217,3 +217,26 @@ def test_pingpong_rejects_unpaired_barriers():
     with pytest.raises(ValueError, match="only valid inside"):
         with pp.memory():
             pass
+
+
+def test_pingpong_shared_program():
+    """per_group=False: one traced body for both groups between the lead / tail barriers."""
+    from tvm_tirx import tirx
+
+    wave = tirx.Var("wave", "int32")
+    pp = PingPong(wave, num_waves=8)
+    seen = []
+
+    def program(group):
+        seen.append(group)
+        with pp.memory():
+            pass
+        with pp.compute():
+            pass
+
+    text = _trace(lambda: pp.run(program, per_group=False))
+    assert len(seen) == 1 and not isinstance(seen[0], int)
+    assert "else" not in text, text
+    assert text.count("s.barrier") == 4 and text.count("s.setprio") == 2, text
+    lead, tail = text.index("wave // 4 == 1"), text.index("wave // 4 == 0")
+    assert lead < text.index("s.setprio") < tail, text

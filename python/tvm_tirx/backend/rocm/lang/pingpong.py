@@ -77,7 +77,7 @@ class PingPong:
         self.num_waves = num_waves
         self.group_size = num_waves // 2
         self.prio = prio
-        self.group = None  # the group being traced inside run(): 0 or 1
+        self.group = None  # the group being traced inside run(): 0 / 1, or group_of()
         self._phases = None  # phase kinds traced for the current group
         self._in_phase = None
 
@@ -143,12 +143,28 @@ class PingPong:
         finally:
             self.group, self._phases, self._in_phase = None, None, None
 
-    def run(self, body):
+    def run(self, body, *, per_group=True):
         """Emit ``if group == 0: body(0); s_barrier  else: s_barrier; body(1)``.
 
         ``body(group)`` is traced twice, once per group (``group`` is a Python int), and must
         open its phases with ``memory()`` / ``compute()``. Returns the phase sequence.
+
+        ``per_group=False`` traces ``body`` once with ``group`` the runtime expression
+        ``group_of()`` and emits ``if group == 1: s_barrier; body; if group == 0: s_barrier``:
+        one copy of the main loop for both groups (half the code, and register allocation
+        sees one loop instead of two), at the price of making every group difference a
+        runtime value (waits, which must be static, then have to suit both groups).
         """
+        if not per_group:
+            group = self.group_of()
+            with T.if_(group == 1), T.then_():
+                _amdgcn.s_barrier()  # group 1's lead: it starts one phase behind
+            phases = self._trace(group, body)
+            with T.if_(group == 0), T.then_():
+                _amdgcn.s_barrier()  # group 0's tail: pairs with group 1's lead
+            if not phases:
+                raise ValueError("the ping-pong body opened no phase")
+            return phases
         with T.if_(self.group_of() == 0):
             with T.then_():
                 first = self._trace(0, body)
