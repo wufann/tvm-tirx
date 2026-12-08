@@ -23,7 +23,7 @@
 import pytest
 
 from tvm_tirx.backend.rocm.amdgcn import SG, waitcnt_imm
-from tvm_tirx.backend.rocm.lang import LdsRing, alternate, interleave, spread
+from tvm_tirx.backend.rocm.lang import LdsRing, PingPong, alternate, interleave, spread
 from tvm_tirx.backend.rocm.launch import KernelAttributes, LaunchConfig
 from tvm_tirx.script import tirx as T
 
@@ -169,3 +169,51 @@ def test_ring_and_interleave_emit_expected_waits():
     text = func.script()
     assert str(waitcnt_imm(vmcnt=1)) in text, text
     assert text.count("sched.group.barrier") == 5, text
+
+
+def test_pingpong_emits_offset_groups():
+    """Group 1 passes one barrier before its first phase, group 0 one after its last."""
+    from tvm_tirx import tirx
+
+    wave = tirx.Var("wave", "int32")
+    pp = PingPong(wave, num_waves=8)
+    seen = []
+
+    def program(group):
+        seen.append(group)
+        with pp.memory(lgkmcnt=0):
+            pass
+        with pp.compute():
+            pass
+        with pp.memory(vmcnt=2):
+            pass
+        with pp.compute():
+            pass
+
+    text = _trace(lambda: pp.run(program))
+    assert seen == [0, 1]
+    assert "wave // 4 == 0" in text, text
+    then, other = text.split("else:")
+    assert then.count("s.barrier") == 5 and other.count("s.barrier") == 5, text
+    assert other.index("s.barrier") < other.index("s.waitcnt"), text  # lead barrier first
+    assert text.count("s.setprio") == 8, text
+    assert text.count("s.waitcnt") == 4, text
+
+
+def test_pingpong_rejects_unpaired_barriers():
+    from tvm_tirx import tirx
+
+    pp = PingPong(tirx.Var("wave", "int32"), num_waves=4, prio=None)
+
+    def uneven(group):
+        with pp.memory():
+            pass
+        if group:
+            with pp.compute():
+                pass
+
+    with pytest.raises(ValueError, match="phase sequences differ"):
+        _trace(lambda: pp.run(uneven))
+    with pytest.raises(ValueError, match="only valid inside"):
+        with pp.memory():
+            pass

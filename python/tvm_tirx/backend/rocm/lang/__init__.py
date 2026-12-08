@@ -16,7 +16,8 @@
 # under the License.
 """ROCm-specific TIRx language helpers (the CDNA counterparts of ``backend.cuda.lang``)."""
 
+from .pingpong import PingPong
 from .ring import LdsRing
 from .schedule import alternate, interleave, spread
 
-__all__ = ["LdsRing", "alternate", "interleave", "spread"]
+__all__ = ["LdsRing", "PingPong", "alternate", "interleave", "spread"]
