@@ -634,6 +634,92 @@ def cvt_pk_bf16_f32(lo, hi, *, loc: Location = UNKNOWN_LOC):
     return call_intrin("tirx.amdgcn_cvt_pk_bf16_f32", lo, hi, ty="int32", loc=loc)
 
 
+def perm(a, b, sel, *, loc: Location = UNKNOWN_LOC):
+    """``v_perm_b32``: byte i of the result is byte ``sel_i`` (byte i of ``sel``) of the 8 bytes
+    ``{a, b}``, ``b`` being bytes 0..3 and ``a`` bytes 4..7. Selector 12 gives 0x00, 13 and
+    above 0xff, 8 / 9 / 10 / 11 the sign of ``b``'s byte 1 / 3 and ``a``'s byte 1 / 3."""
+    return call_llvm_pure_intrin("llvm.amdgcn.perm", a, b, sel, ty="int32", loc=loc)
+
+
+_FP8_FORMATS = ("fp8", "bf8")
+
+
+def _fp8_format(fmt):
+    if fmt not in _FP8_FORMATS:
+        raise ValueError(f"fmt must be one of {_FP8_FORMATS}, got {fmt!r}")
+    return fmt
+
+
+def cvt_scalef32_pk_fp8_f32(
+    a, b, scale, old=None, hi=False, fmt="fp8", *, loc: Location = UNKNOWN_LOC
+):
+    """``v_cvt_scalef32_pk_{fp8,bf8}_f32``: ``a / scale`` and ``b / scale`` rounded to fp8
+    (e4m3fn) or bf8 (e5m2), nearest even; out of range gives NaN (fp8) / inf (bf8), no
+    saturation. The two bytes (``a`` low) replace 16-bit word ``hi`` of ``old`` (default 0);
+    returns the int32. ``scale`` is an f32, e.g. an MX block scale 2^e."""
+    from tvm_tirx.ir.prim import Broadcast  # pylint: disable=import-outside-toplevel
+    from tvm_tirx.tirx.op import reinterpret  # pylint: disable=import-outside-toplevel
+
+    old16 = Broadcast(_const(0, "int16"), 2) if old is None else reinterpret(old, ty="int16x2")
+    out = call_llvm_pure_intrin(
+        f"llvm.amdgcn.cvt.scalef32.pk.{_fp8_format(fmt)}.f32",
+        old16,
+        a,
+        b,
+        scale,
+        _const(bool(hi), "bool"),
+        ty="int16x2",
+        loc=loc,
+    )
+    return reinterpret(out, ty="int32", loc=loc)
+
+
+def cvt_scalef32_pk_f32_fp8(src, scale, hi=False, fmt="fp8", *, loc: Location = UNKNOWN_LOC):
+    """``v_cvt_scalef32_pk_f32_{fp8,bf8}``: the two fp8 / bf8 bytes of 16-bit word ``hi`` of the
+    int32 ``src``, times ``scale``, as a float32x2 (low byte first)."""
+    return call_llvm_pure_intrin(
+        f"llvm.amdgcn.cvt.scalef32.pk.f32.{_fp8_format(fmt)}",
+        src,
+        scale,
+        _const(bool(hi), "bool"),
+        ty="float32x2",
+        loc=loc,
+    )
+
+
+def cvt_scalef32_pk_fp4_f32(a, b, scale, old=None, byte=0, *, loc: Location = UNKNOWN_LOC):
+    """``v_cvt_scalef32_pk_fp4_f32``: ``a / scale`` and ``b / scale`` rounded to fp4 (e2m1,
+    nearest even, saturating at +-6) into byte ``byte`` (0..3) of ``old`` (default 0), ``a``
+    in the low nibble; returns the int32."""
+    if byte not in (0, 1, 2, 3):
+        raise ValueError(f"byte must be 0..3, got {byte}")
+    return call_llvm_pure_intrin(
+        "llvm.amdgcn.cvt.scalef32.pk.fp4.f32",
+        _const(0, "int32") if old is None else old,
+        a,
+        b,
+        scale,
+        _const(byte, "int32"),
+        ty="int32",
+        loc=loc,
+    )
+
+
+def cvt_scalef32_pk_f32_fp4(src, scale, byte=0, *, loc: Location = UNKNOWN_LOC):
+    """``v_cvt_scalef32_pk_f32_fp4``: the two fp4 values in byte ``byte`` of the int32 ``src``
+    (low nibble first), times ``scale``, as a float32x2."""
+    if byte not in (0, 1, 2, 3):
+        raise ValueError(f"byte must be 0..3, got {byte}")
+    return call_llvm_pure_intrin(
+        "llvm.amdgcn.cvt.scalef32.pk.f32.fp4",
+        src,
+        scale,
+        _const(byte, "int32"),
+        ty="float32x2",
+        loc=loc,
+    )
+
+
 def asm(text, constraints, *args, ty="void", side_effects=True, loc: Location = UNKNOWN_LOC):
     """Inline assembly escape hatch (``$0``.. operands; AMDGPU constraints ``v``/``s``/``a``)."""
     return call_llvm_inline_asm(text, constraints, *args, ty=ty, side_effects=side_effects, loc=loc)
@@ -650,6 +736,10 @@ __all__ = [
     "buffer_load_lds",
     "buffer_store",
     "cvt_pk_bf16_f32",
+    "cvt_scalef32_pk_f32_fp4",
+    "cvt_scalef32_pk_f32_fp8",
+    "cvt_scalef32_pk_fp4_f32",
+    "cvt_scalef32_pk_fp8_f32",
     "ds_bpermute",
     "ds_permute",
     "ds_read_tr16_b64",
@@ -661,6 +751,7 @@ __all__ = [
     "mfma",
     "mfma_scale",
     "mfma_scale_acc",
+    "perm",
     "permlane16_swap",
     "permlane32_swap",
     "rcp",

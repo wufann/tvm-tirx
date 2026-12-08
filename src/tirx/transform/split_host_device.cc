@@ -182,6 +182,16 @@ class HostDeviceSplitter : public StmtExprMutator {
     for (const Var& param : params) {
       if (param->ty.as<TensorTypeObj>()) {
         TensorVar tensor = param.as_or_throw<TensorVar>();
+        // A static shared tensor is per workgroup: passed in from the host it would become a
+        // pointer argument into nothing (the kernel gets no LDS for it). On ROCm this compiled
+        // silently into wrong code, so reject it.
+        static const auto scope_shared = runtime::MemoryScope::Get("shared");
+        if (device_target->kind->name == "rocm" && tensor.ty()->scope == scope_shared) {
+          TVM_FFI_THROW(ValueError)
+              << "shared tensor " << tensor->name
+              << " is allocated outside the kernel's launch regions; allocate it inside "
+                 "`with T.launch_thread(...)` so that each workgroup gets its own LDS";
+        }
         TensorVar kernel_tensor(tensor->name, tensor.ty(), tensor->loc);
         Var data_param(tensor->name + "_ptr", tensor.ty()->DataPtrType());
         kernel_params.push_back(data_param);

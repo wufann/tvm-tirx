@@ -283,6 +283,23 @@ def test_explicit_stores_to_dynamic_shape_tensors():
     np.testing.assert_array_equal(b.numpy(), expected)
 
 
+def test_shared_tensor_outside_launch_is_rejected():
+    """A shared tensor allocated at the function root would reach the kernel as a pointer
+    argument with no LDS behind it (I-012): compiling it is an error."""
+
+    @T.function
+    def func(A: T.Tensor((128,), "int32"), B: T.Tensor((128,), "int32")):
+        S = T.alloc_tensor(ty_args=[T.Tensor((64,), "int32", scope="shared")])
+        with T.launch_thread("blockIdx.x", 2) as bx:
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                S[lane] = A[bx * 64 + lane]
+                T.amdgcn.s_barrier()
+                B[bx * 64 + lane] = S[63 - lane]
+
+    with pytest.raises(Exception, match="allocated outside the kernel's launch regions"):
+        compile_asm(func)
+
+
 def test_scoped_access_rejects_16_bytes():
     @T.function
     def func(A: T.Tensor((256,), "int32"), B: T.Tensor((256,), "int32")):

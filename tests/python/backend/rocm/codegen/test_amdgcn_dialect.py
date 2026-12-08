@@ -22,6 +22,7 @@
 
 import re
 
+import ml_dtypes
 import numpy as np
 import pytest
 
@@ -434,6 +435,100 @@ def test_mfma_scale_16x16x128_fp4(inplace):
     np.testing.assert_allclose(
         c.numpy().reshape(16, 16), ref, rtol=1e-5, atol=1e-5 * np.abs(ref).max()
     )
+
+
+def _fp4_code(x):
+    """e2m1 code of x: nearest even on the grid 0, 0.5, ..., 6, saturating."""
+    grid = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    mag = np.minimum(np.abs(x), 6.0)
+    idx = np.searchsorted(grid, mag)
+    lo, hi = np.clip(idx - 1, 0, 7), np.clip(idx, 0, 7)
+    dlo, dhi = mag - grid[lo], grid[hi] - mag
+    code = np.where(dlo < dhi, lo, np.where(dhi < dlo, hi, np.where(lo % 2 == 0, lo, hi)))
+    return (code | np.where(np.signbit(x), 8, 0)).astype(np.uint32)  # -0 keeps its sign
+
+
+def _perm_model(a, b, sel):
+    src = np.concatenate([b.view(np.uint8).reshape(-1, 4), a.view(np.uint8).reshape(-1, 4)], 1)
+    out = np.zeros((len(a), 4), np.uint8)
+    for i in range(4):
+        s = (sel >> (8 * i)) & 0xFF
+        if s < 8:
+            out[:, i] = src[:, s]
+        elif s < 12:
+            byte = src[:, [1, 3, 5, 7][s - 8]]
+            out[:, i] = np.where(byte & 0x80, 0xFF, 0)
+        else:
+            out[:, i] = 0 if s == 12 else 0xFF
+    return out.view(np.int32).reshape(-1)
+
+
+@pytest.mark.gpu
+@requires_gfx950
+@pytest.mark.parametrize("fmt", ["fp8", "bf8"])
+def test_scaled_conversions(fmt):
+    """cvt_scalef32_pk_{fp8,bf8}_f32 / _f32_{fp8,bf8}, cvt_scalef32_pk_fp4_f32 / _f32_fp4 and
+    perm against numpy: narrowing divides by the scale, widening multiplies."""
+    np_fmt = ml_dtypes.float8_e4m3fn if fmt == "fp8" else ml_dtypes.float8_e5m2
+    rng = np.random.default_rng(1)
+
+    @T.function
+    def func(
+        A: T.Tensor((64,), "float32"),
+        B: T.Tensor((64,), "float32"),
+        S: T.Tensor((64,), "float32"),
+        P8: T.Tensor((64,), "int32"),
+        F8: T.Tensor((128,), "float32"),
+        P4: T.Tensor((64,), "int32"),
+        F4: T.Tensor((128,), "float32"),
+        PM: T.Tensor((64,), "int32"),
+    ):
+        with T.launch_thread("blockIdx.x", 1):
+            with T.launch_thread("threadIdx.x", 64) as lane:
+                P8[lane] = T.amdgcn.cvt_scalef32_pk_fp8_f32(
+                    A[lane], B[lane], S[lane], old=T.int32(0x11223344), hi=True, fmt=fmt
+                )
+                F8[T.Ramp(lane * 2, 1, 2)] = T.amdgcn.cvt_scalef32_pk_f32_fp8(
+                    P8[lane], S[lane], hi=True, fmt=fmt
+                )
+                P4[lane] = T.amdgcn.cvt_scalef32_pk_fp4_f32(
+                    A[lane], B[lane], S[lane], old=T.int32(0x55667788), byte=2
+                )
+                F4[T.Ramp(lane * 2, 1, 2)] = T.amdgcn.cvt_scalef32_pk_f32_fp4(
+                    P4[lane], S[lane], byte=2
+                )
+                PM[lane] = T.amdgcn.perm(P8[lane], P4[lane], 0x0C0D0703 + (lane % 4) * 0x01010101)
+
+    f = tvm_tirx.compile(func, target=TARGET)
+    dev = tvm_tirx.rocm(0)
+    a = (rng.standard_normal(64) * 4).astype(np.float32)
+    b = (rng.standard_normal(64) * 4).astype(np.float32)
+    s = (2.0 ** rng.integers(-3, 4, 64)).astype(np.float32)
+    outs = [
+        tvm_tirx.runtime.tensor(np.zeros(n, dt), dev)
+        for n, dt in ((64, np.int32), (128, np.float32), (64, np.int32), (128, np.float32),
+                      (64, np.int32))
+    ]  # fmt: skip
+    f(*(tvm_tirx.runtime.tensor(x, dev) for x in (a, b, s)), *outs)
+    p8, f8, p4, f4, pm = (o.numpy() for o in outs)
+
+    q8 = np.stack([(a / s).astype(np_fmt), (b / s).astype(np_fmt)], 1).view(np.uint8)
+    expect8 = (q8[:, 0].astype(np.uint32) | (q8[:, 1].astype(np.uint32) << 8)) << 16 | 0x3344
+    np.testing.assert_array_equal(p8.view(np.uint32), expect8)
+    deq8 = q8.view(np_fmt).astype(np.float32) * s[:, None]
+    np.testing.assert_array_equal(f8.reshape(64, 2), deq8)
+
+    q4 = _fp4_code(a / s) | (_fp4_code(b / s) << 4)
+    np.testing.assert_array_equal(p4.view(np.uint32), (q4 << 16) | 0x55000000 | 0x7788)
+    grid = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+    deq4 = np.stack([grid[q4 & 0xF], grid[q4 >> 4]], 1).astype(np.float32) * s[:, None]
+    np.testing.assert_array_equal(f4.reshape(64, 2), deq4)
+
+    sel = 0x0C0D0703 + (np.arange(64) % 4) * 0x01010101
+    expect = np.concatenate(
+        [_perm_model(p8[i : i + 1], p4[i : i + 1], int(sel[i])) for i in range(64)]
+    )
+    np.testing.assert_array_equal(pm, expect)
 
 
 @pytest.mark.parametrize("guard", [0, 2, 6])

@@ -180,7 +180,9 @@ def _sync():
 
 def _cross_lane():
     @T.function
-    def func(A: T.Tensor((64,), "int32"), F: T.Tensor((64,), "float32")):
+    def func(
+        A: T.Tensor((64,), "int32"), F: T.Tensor((64,), "float32"), B: T.Tensor((64,), "int32")
+    ):
         with T.launch_thread("blockIdx.x", 1):
             with T.launch_thread("threadIdx.x", 64) as lane:
                 pair = T.alloc_tensor(ty_args=[T.Tensor((4,), "int32", scope="local")])
@@ -204,6 +206,15 @@ def _cross_lane():
                     + T.amdgcn.rsq(F[lane])
                     + T.reinterpret(T.amdgcn.cvt_pk_bf16_f32(F[lane], F[lane]), ty="float32")
                 )
+                q8 = T.amdgcn.cvt_scalef32_pk_fp8_f32(F[lane], F[lane], T.float32(2))
+                q4 = T.amdgcn.cvt_scalef32_pk_fp4_f32(F[lane], F[lane], T.float32(2))
+                cv = T.alloc_tensor(ty_args=[T.Tensor((2,), "int32", scope="local")])
+                cv[T.Ramp(0, 1, 2)] = T.reinterpret(
+                    T.amdgcn.cvt_scalef32_pk_f32_fp8(q8, T.float32(2))
+                    + T.amdgcn.cvt_scalef32_pk_f32_fp4(q4, T.float32(2)),
+                    ty="int32x2",
+                )
+                B[lane] = T.amdgcn.perm(cv[0], cv[1], 0x0C0D0703)
                 T.amdgcn.asm("s_nop 0", "")
 
     return func
